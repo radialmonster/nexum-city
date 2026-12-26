@@ -122,6 +122,16 @@ export class BotRunner {
     return Math.max(Math.min(min, count), Math.min(count, count - humans));
   }
 
+  /** Include the precise roster wave boundary when advancing across downtime. */
+  nextArrivalMs(): number | undefined {
+    const cap = this.o.config.arrivalCap;
+    if (!cap || this.target() >= cap) return undefined;
+    const season = this.o.engine.current.season;
+    const wave = Math.floor((this.o.now() - season.startMs) / ARRIVAL_INTERVAL_MS) + 1;
+    const at = season.startMs + wave * ARRIVAL_INTERVAL_MS;
+    return at < season.finaleStartMs ? at : undefined;
+  }
+
   active(): BotRow[] {
     return this.o.store.allBots().filter((b) => b.retiredMs === null);
   }

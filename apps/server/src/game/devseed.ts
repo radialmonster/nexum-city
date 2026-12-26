@@ -2,7 +2,7 @@ import { Hono } from 'hono';
 import { BOTS } from '@nexum/sim';
 import type { BotKind } from '@nexum/sim';
 import { hashPassword } from './passwords.js';
-import type { Game } from './index.js';
+import { nextSimulationTime, type Game } from './index.js';
 
 const HOUR_MS = 3_600_000;
 const BEAT_MS = 30 * 60_000;
@@ -110,16 +110,7 @@ export function devRoutes(game: Game, clock: DevClock): Hono {
     game.tickOnce();
     while (clock.now() < until && game.status().tickErrors === errors) {
       const now = clock.now();
-      // Tick at visits and arrivals so scheduled bot decisions and convoy follow-ups run on time.
-      const nextCheckin = (game.bots?.active() ?? []).reduce(
-        (at, bot) => (bot.nextCheckinMs > now ? Math.min(at, Math.ceil(bot.nextCheckinMs)) : at),
-        Math.min(until, now + BEAT_MS),
-      );
-      const next = Object.values(game.engine.current.movements).reduce(
-        (at, movement) =>
-          movement.arriveMs > now ? Math.min(at, Math.ceil(movement.arriveMs)) : at,
-        nextCheckin,
-      );
+      const next = nextSimulationTime(game.engine, game.bots, now, until);
       clock.advance(next - now);
       game.tickOnce();
     }

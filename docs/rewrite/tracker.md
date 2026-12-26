@@ -12,12 +12,13 @@ Live status for [`plan.md`](plan.md). Update this file in the same commit as the
 
 ## Session handoff
 
-**2026-12-25 — local playtesting paused.** Servers stopped December 2. The December 25 check found no later save or log activity and no scheduled Nexum task. Keep FlyWP and the domain decision deferred. Resume the game when the owner requests it.
+**Local Season 2 playtest (2026-12-25).** The December 2 shutdown lasted until December 25. Local play resumed on port 8090. Keep FlyWP and the domain decision deferred.
 
 - **Code checkpoint.** Pushed to `main`: simulation and contracts `6ad70c5`, server and bot arrivals `811295e`, client and panels `b9b4cdf`, playtests and docs `101d0a1`, haul driver selection `c833608`. The full local check passed with 866 tests across 94 files. [GitHub CI passed](https://github.com/radialmonster/nexum-city/actions/runs/51886820008).
 - **Resume.** Follow the [PowerShell runbook](../../README.md#resume-the-saved-local-playtest). The 8090 playtest has its own account database. Back it up before boot because the elapsed time can end a season. For offline analysis, use the [read-only season report](../../apps/server/src/game/README.md#local-test-clock). The earlier accelerated test cities are separate saves.
 - **Restart rehearsal.** On December 25 a disposable copy of the 8090 save advanced to Season 2 on boot. The health endpoint reported one account, seven factions and zero tick errors. The original save stayed offline. Verify the season again when resuming.
 - **Last UI pass.** Recent Activity, What to do first, Active orders and the district or empire heading open larger windows. Recent Activity keeps its filter. Chrome checks covered 2560×1440, 1920×1080 and 390×844. Use theme tokens, CSS modules and WebP captures.
+- **Season 2 resumed December 25.** The original 8090 save rolled over on the earlier build. A pre-resume backup exists under the playtest directory. Subsequent boots replay missed bot visits, movement arrivals and roster waves within the saved season before archiving it. Check the server health endpoint for current status.
 - **Next playtest suggestion.** Check the returning player's standings, home and active orders after rollover. For a two-seat haul, select Crew 2 first, then add Crew 1 as escort. Verify Crew 2 stays the driver. The regression test checks both the labels and the order sent. The older accelerated playtest logged health failures before shutdown. The current watchdog uses wall time and has a passing accelerated-clock test.
 
 ## Phase A: Fresh public repository

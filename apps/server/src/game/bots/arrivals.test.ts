@@ -51,7 +51,12 @@ it('keeps incumbents and adds one bot each twelve game hours, up to the cap, acr
     game = open();
     expect(tick(12 * HOUR).map((bot) => bot.playerId)).toEqual(third.map((bot) => bot.playerId));
     expect(tick(24 * HOUR - 1)).toHaveLength(3);
-    expect(tick(24 * HOUR)).toHaveLength(4);
+    game.stop();
+    now = start + 36 * HOUR;
+    game = open();
+    const fourth = game.bots?.active().at(-1);
+    expect(fourth?.createdMs).toBe(start + 24 * HOUR);
+    expect(fourth?.checkins).toBeGreaterThan(0);
     expect(tick(36 * HOUR)).toHaveLength(4);
     expect(tick(7 * 24 * HOUR)).toHaveLength(2);
     expect(tick(7 * 24 * HOUR + 12 * HOUR)).toHaveLength(3);

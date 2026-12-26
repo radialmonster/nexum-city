@@ -80,8 +80,29 @@ export interface Game {
   backup(): string | undefined;
 }
 
+/** Advance at visits and arrivals so bots act on the world as it was at that instant. */
+export function nextSimulationTime(
+  engine: Engine,
+  bots: BotRunner | null,
+  now: number,
+  until: number,
+): number {
+  let next = Math.min(until, now + 30 * 60_000);
+  const arrival = bots?.nextArrivalMs();
+  if (arrival !== undefined && arrival > now) next = Math.min(next, arrival);
+  for (const bot of bots?.active() ?? []) {
+    if (bot.nextCheckinMs > now) next = Math.min(next, Math.ceil(bot.nextCheckinMs));
+  }
+  for (const movement of Object.values(engine.current.movements)) {
+    if (movement.arriveMs > now) next = Math.min(next, Math.ceil(movement.arriveMs));
+  }
+  return next;
+}
+
 export function createGame(options: GameOptions): Game {
-  const now = options.now ?? Date.now;
+  const clock = options.now ?? Date.now;
+  let replayMs: number | undefined;
+  const now = () => replayMs ?? clock();
   const tickWallNow = options.tickWallNow ?? now;
   const db = openDatabase(join(options.dataDir, 'nexum.db'), now);
   const store = new Store(db);
@@ -118,6 +139,33 @@ export function createGame(options: GameOptions): Game {
     log: options.log,
     onNewSeason: () => bots?.reconcile(),
   });
+  // Complete the saved season in chronological order before the manager can archive it.
+  // A long outage starts the next city at boot, keeping returning players in its opening rush.
+  if (engine.rulesChangedFrom === undefined) {
+    const target = Math.min(clock(), engine.current.season.endMs);
+    if (
+      bots &&
+      engine.current.nowMs < target &&
+      (bots.active().length > 0 || bots.nextArrivalMs() !== undefined)
+    ) {
+      replayMs = engine.current.nowMs;
+      try {
+        bots.run();
+        while (replayMs < target) {
+          replayMs = nextSimulationTime(engine, bots, replayMs, target);
+          engine.tick();
+          bots.run();
+        }
+      } catch (error) {
+        db.close();
+        throw error;
+      } finally {
+        replayMs = undefined;
+      }
+    } else {
+      engine.tick();
+    }
+  }
   seasons.init();
   streamSeasonStartMs = engine.current.season.startMs;
   const sessions = new Sessions(store, now);

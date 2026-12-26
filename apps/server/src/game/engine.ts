@@ -116,7 +116,7 @@ export class Engine {
     this.lastSnapshotAt = opts.now();
   }
 
-  /** Loads the latest snapshot (or creates the world), replays later inputs and catches up. */
+  /** Restore durable inputs first. The game scheduler then advances through missed visits. */
   static open(opts: EngineOptions): Engine {
     const { store } = opts;
     const snap = store.latestSnapshot();
@@ -149,7 +149,8 @@ export class Engine {
     }
     engine.lastInputAt = engine.state.nowMs;
     // Under changed rules the old state is only read (to archive it), never stepped forward.
-    if (engine.rulesChangedFrom === undefined) engine.tick();
+    const last = engine.pending.at(-1);
+    if (engine.rulesChangedFrom === undefined && last) engine.tickTo(last.atMs);
     return engine;
   }
 
@@ -180,8 +181,12 @@ export class Engine {
 
   /** Steps the sim to the game clock, applying queued inputs. Safe to call at any time. */
   tick(): TickResult {
+    return this.tickTo(this.opts.now());
+  }
+
+  private tickTo(targetMs: number): TickResult {
     // The world freezes at the end of the season; the season manager starts the next one.
-    const nowMs = Math.min(Math.max(this.opts.now(), this.state.nowMs), this.state.season.endMs);
+    const nowMs = Math.min(Math.max(targetMs, this.state.nowMs), this.state.season.endMs);
     const due = this.pending.filter((i) => i.atMs <= nowMs);
     const result = step(this.state, due.map(Store.toInput), nowMs);
     const everyone = Object.keys(result.state.players);

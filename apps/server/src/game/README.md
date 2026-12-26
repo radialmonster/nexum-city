@@ -19,8 +19,11 @@ never edit an applied one.
 | `bots`                   | bot roster: personality, crew name, next check-in, retired time            |
 | `seasons`                | one frozen row per finished season: standings, names, stats (hall of fame) |
 
-Boot: load the latest snapshot, replay later inputs with `step`, then catch the clock up to
-`Date.now()` in one `step`. A snapshot is written every `SNAPSHOT_MS` (5 min) and on shutdown. Orders
+Boot loads the latest snapshot and replays accepted inputs through the last recorded order.
+With active bots, the server then advances to each scheduled visit, roster wave and movement
+arrival through the earlier of the current time and the saved season's end. Bots issue orders
+through the normal validation path. If the season and its break have ended, the server archives
+the standings and starts one new city at boot. Human players receive new homes there. A snapshot is written every `SNAPSHOT_MS` (5 min) and on shutdown. Orders
 are appended (and fsynced) before they are acknowledged. Registration adds the player and writes a
 snapshot in the same transaction, because `addPlayer` is not an input and cannot be replayed.
 Events are inserted with `INSERT OR IGNORE`, so replay never duplicates them.
@@ -47,7 +50,7 @@ See the [PowerShell runbook](../../../../README.md#run-locally) for development,
 
 Start the server with `DEV_SEED=true`, a separate `DATA_DIR`, and a free `PORT` to test on a copy of a running save. The test server listens on `127.0.0.1`. After signing in, the game shows **+15 min**, **+1 hour**, and **+6 hours** above the map. **Next timer** can jump right to your next construction, arrival, settlement, crew readiness, ambush expiry or contract deadline when an exact time is known. Each jump processes orders, season transitions, and scheduled bot check-ins. The clock is saved with the test world, and a jump past the season end starts the next season in that copy.
 
-Set `DEV_BOT_ARRIVAL_CAP=16` to keep the first `BOT_COUNT` crews and add one bot every 12 game hours until 16 are active or the finale closes registration. This only applies with `DEV_SEED=true` and does not retire bots when a player joins. The schedule is based on the season start, so an older save may catch up with several arrivals at once. Use a fresh test world to watch them arrive one by one.
+Set `DEV_BOT_ARRIVAL_CAP=16` to keep the first `BOT_COUNT` crews and add one bot every 12 game hours until 16 are active or the finale closes registration. This only applies with `DEV_SEED=true` and does not retire bots when a player joins. The schedule follows the season start. Catch-up processes missed waves at their scheduled times. Use a fresh test world to watch them arrive one by one.
 
 Use `DEV_CLOCK_RATE=48` with a dedicated test save to let the local clock run at 48 game seconds per wall second. A seven-day season takes about 3½ real hours and the 12-game-hour bot arrivals are about 15 real minutes apart. The banner shows the rate. Default is 1× and this setting has no effect with `DEV_SEED=false`.
 

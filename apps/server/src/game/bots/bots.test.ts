@@ -199,7 +199,7 @@ describe('bot construction handoff', () => {
     first.engine.abandon();
     first.db.close();
 
-    // Startup catch-up processes the arrival before the new BotRunner can subscribe to ticks.
+    // Startup catch-up must process the arrival exactly once, including its purchase and return.
     clock.t = departed.arriveMs;
     const reopened = open(clock, dir);
     const [atHub] = reopened.store.botSupplyArrivalsAfter(0, T0);
@@ -333,6 +333,36 @@ describe('bot orders', () => {
     // The sim bots propose a build or recruit without checking the district can pay for it, so
     // some proposals are rejected (insufficient_goods); the engine just refuses and logs them.
     expect(s?.rejected).toBeGreaterThanOrEqual(0);
+  });
+
+  it('plays every scheduled visit during an outage and never repeats it on restart', () => {
+    const clock = { t: T0 };
+    const first = open(clock);
+    first.tickOnce();
+    const roster = first.store.allBots();
+    const dir = first.options.dataDir;
+    first.stop();
+    clock.t += 36 * HOUR;
+    const resumed = open(clock, dir);
+    for (const bot of roster) {
+      let due = bot.nextCheckinMs;
+      let visits = 0;
+      while (due <= clock.t) {
+        visits++;
+        due += checkinGapMs(11, bot.playerId, bot.kind, visits);
+      }
+      expect(resumed.store.allBots().find((row) => row.playerId === bot.playerId)).toMatchObject({
+        checkins: visits,
+        nextCheckinMs: due,
+      });
+    }
+    const orders = resumed.store.inputsAfter(0);
+    expect(orders.some((order) => order.atMs < clock.t)).toBe(true);
+    const hash = resumed.engine.hash();
+    resumed.stop();
+    const again = open(clock, dir);
+    expect(again.engine.hash()).toBe(hash);
+    expect(again.store.inputsAfter(0)).toEqual(orders);
   });
 
   it('are in the durable inputs log, so a restart replays to the same state', () => {
