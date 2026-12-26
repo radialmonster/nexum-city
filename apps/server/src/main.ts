@@ -18,9 +18,10 @@ const pkg = JSON.parse(readFileSync(here('../package.json'), 'utf8')) as { versi
 // src/ and dist/ both sit one level below apps/server, so this resolves to apps/client/dist.
 const clientDir = config.clientDir ?? here('../../client/dist');
 
-const devClock = config.devSeed ? createDevClock() : undefined;
+const devClock = config.devSeed ? createDevClock(Date.now, config.devClockRate) : undefined;
 const game = createGame({
   now: devClock?.now,
+  tickWallNow: Date.now,
   dataDir: config.dataDir,
   tickMs: config.tickMs,
   snapshotMs: config.snapshotMs,
@@ -32,9 +33,16 @@ const game = createGame({
   trustProxy: config.trustProxy,
   backupHourUtc: config.backupHourUtc,
   backupKeep: config.backupKeep,
-  bots: { enabled: config.botsEnabled, count: config.botCount, min: config.botMin },
+  bots: {
+    enabled: config.botsEnabled,
+    count: config.botCount,
+    min: config.botMin,
+    arrivalCap: config.devBotArrivalCap,
+  },
   log: (entry) => log({ time: new Date().toISOString(), ...entry }),
 });
+// A saved test world may already be ahead of the wall clock after a previous jump.
+if (devClock) devClock.advance(game.engine.current.nowMs - devClock.now());
 game.start();
 
 const app = createApp({
@@ -44,16 +52,19 @@ const app = createApp({
   log,
   ...(devClock ? { dev: devClock } : {}),
 });
-const server = serve({ fetch: app.fetch, port: config.port }, (info) => {
-  log({
-    time: new Date().toISOString(),
-    level: 'info',
-    msg: 'listening',
-    port: info.port,
-    dataDir: config.dataDir,
-    clientDir,
-  });
-});
+const server = serve(
+  { fetch: app.fetch, port: config.port, ...(devClock ? { hostname: '127.0.0.1' } : {}) },
+  (info) => {
+    log({
+      time: new Date().toISOString(),
+      level: 'info',
+      msg: 'listening',
+      port: info.port,
+      dataDir: config.dataDir,
+      clientDir,
+    });
+  },
+);
 
 let stopping = false;
 function shutdown(signal: string): void {

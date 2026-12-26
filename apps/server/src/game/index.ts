@@ -14,6 +14,8 @@ export interface GameOptions {
   readonly dataDir: string;
   /** The game clock; defaults to wall time. */
   readonly now?: (() => number) | undefined;
+  /** Real elapsed clock for the tick-loop watchdog, distinct in accelerated test worlds. */
+  readonly tickWallNow?: (() => number) | undefined;
   readonly tickMs: number;
   readonly snapshotMs: number;
   readonly seed: number;
@@ -80,6 +82,7 @@ export interface Game {
 
 export function createGame(options: GameOptions): Game {
   const now = options.now ?? Date.now;
+  const tickWallNow = options.tickWallNow ?? now;
   const db = openDatabase(join(options.dataDir, 'nexum.db'), now);
   const store = new Store(db);
   const engine = Engine.open({
@@ -91,12 +94,19 @@ export function createGame(options: GameOptions): Game {
     log: options.log,
   });
   const hub = new Hub();
+  let streamSeasonStartMs: number | undefined;
   engine.onTick((r) => {
+    const seasonStartMs = engine.current.season.startMs;
+    if (seasonStartMs !== streamSeasonStartMs) {
+      // Player IDs can be reassigned in the new city. Never deliver it to the old subscriptions.
+      streamSeasonStartMs = seasonStartMs;
+      hub.closeAll();
+    }
     if (hub.size > 0) hub.publishTick(r.nowMs, r.events);
   });
   const botCfg = options.bots;
   const bots =
-    botCfg?.enabled && botCfg.count > 0
+    botCfg?.enabled && (botCfg.count > 0 || (botCfg.arrivalCap ?? 0) > 0)
       ? new BotRunner({ engine, store, now, seed: options.seed, config: botCfg, log: options.log })
       : null;
   const seasons = new SeasonManager({
@@ -109,6 +119,7 @@ export function createGame(options: GameOptions): Game {
     onNewSeason: () => bots?.reconcile(),
   });
   seasons.init();
+  streamSeasonStartMs = engine.current.season.startMs;
   const sessions = new Sessions(store, now);
   const limit = options.authLimit ?? { max: 20, windowMs: 60_000 };
   const log = options.log;
@@ -126,7 +137,7 @@ export function createGame(options: GameOptions): Game {
     const t0 = performance.now();
     try {
       engine.tick();
-      lastTickAt = now();
+      lastTickAt = tickWallNow();
       seasons.check();
       if (!engine.seasonOver) bots?.run();
     } catch (err) {
@@ -165,7 +176,7 @@ export function createGame(options: GameOptions): Game {
   const status = (): GameStatus => {
     const state = engine.current;
     return {
-      tickLagMs: lastTickAt === undefined ? null : Math.max(0, now() - lastTickAt),
+      tickLagMs: lastTickAt === undefined ? null : Math.max(0, tickWallNow() - lastTickAt),
       snapshotAgeMs: Math.max(0, now() - engine.lastSnapshotMs),
       lastSnapshotMs: engine.lastSnapshotMs,
       players: Object.keys(state.players).length,

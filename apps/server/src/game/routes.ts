@@ -31,6 +31,7 @@ import type {
 } from '@nexum/contracts';
 import type { ZodType } from 'zod';
 import type { Game } from './index.js';
+import { describeBot } from './bots/personalities.js';
 import { dummyHash, hashPassword, verifyPassword } from './passwords.js';
 import { SESSION_COOKIE, SESSION_TTL_MS } from './sessions.js';
 import type { AccountRow } from './store.js';
@@ -144,7 +145,7 @@ export function gameRoutes(game: Game): Hono<Env> {
       const created = engine.createPlayer((playerId) => {
         account = store.insertAccount(body.username, pwHash, playerId, game.now());
       }, body.username);
-      if (!created.ok) return fail(c, 503, created.error);
+      if (!created.ok) return fail(c, created.error === 'season_finale' ? 409 : 503, created.error);
       if (!account) throw new Error('account was not created');
       startSession(c, account.id);
       const res: AuthResponse = {
@@ -201,12 +202,23 @@ export function gameRoutes(game: Game): Hono<Env> {
     const state = engine.current;
     if (!state.players[account.playerId]) return fail(c, 404, 'not_found');
     const view = viewFor(state, account.playerId);
+    const bots = store.allBots();
     const res: MeResponse = {
       ok: true,
       account: { id: account.id, username: account.username },
       playerId: account.playerId,
       view,
-      names: store.crewNames(),
+      names: store.crewNames(bots),
+      botStyles: Object.fromEntries(
+        bots.map((bot) => [
+          bot.playerId,
+          {
+            role: bot.kind,
+            motto: bot.motto,
+            style: describeBot(bot.kind, bot.name),
+          },
+        ]),
+      ),
     };
     return c.json(res);
   });
@@ -241,14 +253,20 @@ export function gameRoutes(game: Game): Hono<Env> {
   });
 
   api.post('/orders', requireAuth, async (c) => {
-    const account = c.get('account');
-    const wait = game.orderLimiter.hit(account.playerId);
+    const accountId = c.get('account').id;
+    const wait = game.orderLimiter.hit(String(accountId));
     if (wait) {
       c.header('Retry-After', String(wait));
       return fail(c, 429, 'rate_limited', { retryAfterS: wait });
     }
     const body = await readJson(c, placeOrderRequestSchema);
     if (isResponse(body)) return body;
+    if (body.seasonStartMs !== undefined && body.seasonStartMs !== engine.current.season.startMs) {
+      return fail(c, 409, 'season_changed');
+    }
+    // Parsing the body is async. Bind the order to the account's crew in the currently active world.
+    const account = store.accountById(accountId);
+    if (!account) return fail(c, 401, 'unauthorized');
     // The schema mirrors the sim's Order union (checked in packages/contracts); zod types
     // optional cargo keys as `T | undefined`, hence the cast.
     const result = engine.acceptOrder(account.playerId, body.order as Order);
@@ -315,9 +333,12 @@ export function gameRoutes(game: Game): Hono<Env> {
   });
 
   api.get('/stream', requireAuth, (c) => {
-    const { playerId } = c.get('account');
+    const accountId = c.get('account').id;
     c.header('X-Accel-Buffering', 'no'); // keep nginx from buffering the stream
     return streamSSE(c, async (stream) => {
+      const account = store.accountById(accountId);
+      if (!account) return;
+      const { playerId } = account;
       let finish!: () => void;
       const closed = new Promise<void>((resolve) => (finish = resolve));
       const send = (event: string, data: unknown, id?: number): void => {

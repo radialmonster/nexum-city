@@ -2,12 +2,21 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import { checkInvariants } from '@nexum/sim';
+import { placeOrderRequestSchema } from '@nexum/contracts';
+import { checkInvariants, toAtoms, viewFor } from '@nexum/sim';
 import { createGame } from '../index.js';
 import type { Game } from '../index.js';
 import { Hub } from '../hub.js';
 import { checkinGapMs } from './schedule.js';
-import { PERSONAS, ROSTER } from './personalities.js';
+import {
+  PERSONAS,
+  ROSTER,
+  hunterProfileFor,
+  merchantProfileFor,
+  raiderProfileFor,
+  usesGarrison,
+} from './personalities.js';
+import { stateFromView } from './view.js';
 
 const T0 = Date.UTC(2026, 10, 22, 12, 0, 0);
 const MIN = 60_000;
@@ -61,6 +70,36 @@ function joinHuman(game: Game, name: string): string {
 }
 
 describe('bot roster', () => {
+  it('uses the Quarters plan only for Iron Orchard', () => {
+    expect(usesGarrison('turtle', 'Iron Orchard')).toBe(true);
+    expect(usesGarrison('turtle', 'Iron Orchard 2')).toBe(true);
+    expect(usesGarrison('turtle', 'Hush Collective')).toBe(false);
+    expect(usesGarrison('hunter', 'Iron Orchard')).toBe(false);
+  });
+
+  it('recognizes named raiders from existing rows without changing other bot defaults', () => {
+    expect(raiderProfileFor('raider', 'Static Wolves')).toBe('territorial');
+    expect(raiderProfileFor('raider', 'Red Kestrels')).toBe('opportunist');
+    expect(raiderProfileFor('raider', 'Static Wolves 2')).toBe('territorial');
+    expect(raiderProfileFor('raider', 'Chrome Jackals')).toBeUndefined();
+    expect(raiderProfileFor('merchant', 'Red Kestrels')).toBeUndefined();
+  });
+
+  it('recognizes named merchants from existing rows without changing other bot defaults', () => {
+    expect(merchantProfileFor('merchant', 'Gilt Line Syndicate')).toBe('bulk');
+    expect(merchantProfileFor('merchant', 'Lantern Exchange')).toBe('courier');
+    expect(merchantProfileFor('merchant', 'Lantern Exchange 2')).toBe('courier');
+    expect(merchantProfileFor('merchant', 'Copper Saints')).toBeUndefined();
+    expect(merchantProfileFor('turtle', 'Lantern Exchange')).toBeUndefined();
+  });
+
+  it('recognizes hunter profiles from existing rows without changing other hunters', () => {
+    expect(hunterProfileFor('hunter', 'Lamp Wardens')).toBe('lookout');
+    expect(hunterProfileFor('hunter', 'Night Shift Patrol 2')).toBe('escort');
+    expect(hunterProfileFor('hunter', 'Tower Eleven')).toBeUndefined();
+    expect(hunterProfileFor('raider', 'Night Shift Patrol')).toBeUndefined();
+  });
+
   it('spawns the full roster with a personality mix and names', () => {
     const clock = { t: T0 };
     const game = open(clock);
@@ -117,6 +156,86 @@ describe('bot roster', () => {
   });
 });
 
+describe('bot construction handoff', () => {
+  it('resumes a scheduled buy and return after downtime without replaying its handoff twice', () => {
+    const clock = { t: T0 };
+    const dir = mkdtempSync(join(tmpdir(), 'nexum-bots-supply-'));
+    dirs.push(dir);
+    const first = open(clock, dir);
+    first.bots?.reconcile();
+    const list = first.store.allBots();
+    const gilt = list.find((bot) => bot.name === 'Gilt Line Syndicate');
+    if (!gilt) throw new Error('Missing bulk merchant fixture');
+    const home = Object.values(first.engine.current.districts).find(
+      (d) => d.owner === gilt.playerId,
+    );
+    const player = first.engine.current.players[gilt.playerId];
+    if (!home || !player) throw new Error('Missing bot home');
+    for (const bot of list) first.store.setBotCheckin(bot.playerId, T0 + 24 * HOUR, bot.checkins);
+    // Deliberate fixture: a full producer can finance a parts fetch by selling its own data.
+    home.kind = 'archive';
+    home.warehouse = {
+      parts: toAtoms(25),
+      power: toAtoms(15),
+      data: toAtoms(65),
+      supplies: toAtoms(15),
+    };
+    home.warehouseValue = {
+      parts: toAtoms(450),
+      power: toAtoms(210),
+      data: toAtoms(1560),
+      supplies: toAtoms(150),
+    };
+    player.credits = toAtoms(1500);
+    first.engine.snapshot();
+    first.bots?.checkIn(gilt);
+    const departed = Object.values(first.engine.current.movements).find((m) => m.botSupplyTrip);
+    if (!departed) throw new Error('The bot did not start a real supply haul');
+    const persisted = first.store
+      .inputsAfter(0)
+      .find((row) => row.order.type === 'haul' && row.order.botSupplyTrip === true);
+    if (!persisted) throw new Error('Provenance was not written with the accepted order');
+    expect(placeOrderRequestSchema.safeParse({ order: persisted.order }).success).toBe(false);
+    first.engine.abandon();
+    first.db.close();
+
+    // Startup catch-up processes the arrival before the new BotRunner can subscribe to ticks.
+    clock.t = departed.arriveMs;
+    const reopened = open(clock, dir);
+    const [atHub] = reopened.store.botSupplyArrivalsAfter(0, T0);
+    expect(atHub?.event).toMatchObject({
+      actors: [gilt.playerId],
+      data: { movementId: departed.id, botSupplyTrip: true },
+    });
+    reopened.bots?.run();
+    const followups = reopened.store
+      .inputsAfter(persisted.seq)
+      .filter((row) => row.actorId === gilt.playerId);
+    expect(
+      followups.some(
+        ({ order }) =>
+          order.type === 'market.place' && order.side === 'buy' && order.good === 'parts',
+      ),
+    ).toBe(true);
+    expect(
+      followups.some(
+        ({ order }) =>
+          order.type === 'haul' && order.to === home.id && (order.cargo.parts ?? 0) > 0,
+      ),
+    ).toBe(true);
+    const cursor = reopened.store.getMeta('bot_supply_arrival_seq');
+    expect(Number(cursor)).toBe(atHub?.seq);
+    reopened.stop();
+
+    const resumed = open(clock, dir);
+    resumed.bots?.run();
+    expect(
+      resumed.store.inputsAfter(persisted.seq).filter((row) => row.actorId === gilt.playerId),
+    ).toEqual(followups);
+    expect(resumed.store.getMeta('bot_supply_arrival_seq')).toBe(cursor);
+  });
+});
+
 describe('check-in schedule', () => {
   it('is deterministic per seed and jittered', () => {
     const a = [0, 1, 2, 3].map((i) => checkinGapMs(5, 'p3', 'raider', i));
@@ -152,6 +271,57 @@ describe('check-in schedule', () => {
 });
 
 describe('bot orders', () => {
+  it('gets parts to scheduled defensive bots and starts Watchtowers in a live season', () => {
+    const clock = { t: T0 };
+    const game = open(clock, undefined, 6, 2, 2);
+    joinHuman(game, 'idle');
+    const interval = 30 * MIN;
+    for (let t = interval; t < 7 * 24 * HOUR; t += interval) {
+      clock.t += interval;
+      game.tickOnce();
+    }
+    const rows = game.db
+      .prepare(
+        `SELECT b.kind AS kind, json_extract(i.order_json, '$.type') AS action,
+          json_extract(i.order_json, '$.good') AS good, json_extract(i.order_json, '$.side') AS side,
+          json_extract(i.order_json, '$.building') AS building
+          FROM inputs i JOIN bots b ON b.player_id = i.actor_id`,
+      )
+      .all();
+    for (const kind of ['turtle', 'hunter']) {
+      expect(rows).toContainEqual(
+        expect.objectContaining({ kind, action: 'market.place', good: 'parts', side: 'buy' }),
+      );
+      expect(rows).toContainEqual(
+        expect.objectContaining({ kind, action: 'build', building: 'watchtower' }),
+      );
+    }
+    expect(rows.some((row) => row['action'] === 'stance')).toBe(false);
+    expect(game.status().tickErrors).toBe(0);
+    expect(checkInvariants(game.engine.current)).toEqual([]);
+  }, 30_000);
+
+  it('does not treat a fogged or surveying neutral district as open for settlement', () => {
+    const clock = { t: T0 };
+    const game = open(clock);
+    const playerId = joinHuman(game, 'aria');
+    const view = viewFor(game.engine.current, playerId);
+    const visible = Object.values(view.districts).find((d) => d.relation === 'visible');
+    if (!visible || visible.relation !== 'visible') throw new Error('Missing visible district');
+    view.districts[visible.id] = { ...visible, owner: 'neutral', open: false };
+    view.districts['remembered'] = {
+      relation: 'remembered',
+      id: 'remembered',
+      name: 'Remembered',
+      kind: 'grid',
+      pos: { x: 0, y: 0 },
+      lastKnownOwner: 'neutral',
+    };
+    const state = stateFromView(view);
+    expect(state.districts[visible.id]?.frontier).toBe('built');
+    expect(state.districts['remembered']?.frontier).toBe('built');
+  });
+
   it('only submit orders the engine accepts, and rejections never crash', () => {
     const clock = { t: T0 };
     const game = open(clock);

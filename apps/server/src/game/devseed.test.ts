@@ -17,7 +17,7 @@ afterEach(() => {
   for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true });
 });
 
-function boot(dev: boolean) {
+function boot(dev: boolean, withBots = false, arrivalCap?: number) {
   const dir = mkdtempSync(join(tmpdir(), 'nexum-dev-'));
   dirs.push(dir);
   const clock = createDevClock(() => T0);
@@ -29,6 +29,7 @@ function boot(dev: boolean) {
     seed: 7,
     cookieSecure: false,
     trustProxy: false,
+    ...(withBots ? { bots: { enabled: true, count: 1, min: 1, arrivalCap } } : {}),
   });
   games.push(game);
   const app = createApp({ version: 't', game, ...(dev ? { dev: clock } : {}) });
@@ -47,8 +48,87 @@ describe('dev seed routes', () => {
     expect(loadConfig({}).devSeed).toBe(false);
     expect(loadConfig({ DEV_SEED: 'true' }).devSeed).toBe(true);
     const { app } = boot(false);
+    expect((await app.request('/api/dev/clock')).status).toBe(404);
     expect((await post(app, '/api/dev/seed', {})).status).toBe(404);
     expect((await post(app, '/api/dev/advance', { hours: 1 })).status).toBe(404);
+  });
+
+  it('scales elapsed wall time on the explicitly enabled local test clock', () => {
+    expect(loadConfig({ DEV_CLOCK_RATE: '48' }).devClockRate).toBe(1);
+    expect(loadConfig({ DEV_SEED: 'true', DEV_CLOCK_RATE: '48' }).devClockRate).toBe(48);
+    let wall = T0;
+    const clock = createDevClock(() => wall, 48);
+    expect(clock.now()).toBe(T0);
+    wall += 2000;
+    expect(clock.now()).toBe(T0 + 96_000);
+    clock.advance(45_000);
+    expect(clock.now()).toBe(T0 + 141_000);
+    expect(clock.rate).toBe(48);
+  });
+
+  it('runs each scheduled bot check-in during a jump', async () => {
+    const { app, game, clock } = boot(true, true);
+    expect((await app.request('/api/dev/clock')).status).toBe(200);
+    game.tickOnce();
+    const initial = game.bots?.active()[0];
+    expect(initial?.checkins).toBe(0);
+    const result = await post(app, '/api/dev/advance', { hours: 24 });
+    expect(result.status).toBe(200);
+    expect(clock.offsetMs()).toBe(24 * 3_600_000);
+    expect(game.engine.current.nowMs).toBe(T0 + clock.offsetMs());
+    expect(game.bots?.active()[0]?.checkins).toBeGreaterThan(1);
+    expect(game.bots?.stats.accepted).toBeGreaterThan(0);
+    expect(game.status().tickErrors).toBe(0);
+  });
+
+  it('spawns a staggered arrival when the local clock crosses each 12-hour boundary', async () => {
+    const { app, game } = boot(true, true, 3);
+    await post(app, '/api/dev/advance', { hours: 11.75 });
+    expect(game.bots?.active()).toHaveLength(1);
+    const first = await post(app, '/api/dev/advance', { hours: 0.25 });
+    expect(first.status).toBe(200);
+    expect(game.bots?.active()).toHaveLength(2);
+    expect(game.bots?.active()[1]?.createdMs).toBe(T0 + 12 * 3_600_000);
+    const second = await post(app, '/api/dev/advance', { hours: 12 });
+    expect(second.status).toBe(200);
+    expect(game.bots?.active()).toHaveLength(3);
+    expect(game.bots?.active()[2]?.createdMs).toBe(T0 + 24 * 3_600_000);
+  });
+
+  it('jumps to an absolute timer without rolling back or drifting past it', async () => {
+    const { app, game } = boot(true);
+    const target = T0 + 42_000;
+    const jump = await post(app, '/api/dev/advance', { untilMs: target });
+    expect(jump.status).toBe(200);
+    expect(game.engine.current.nowMs).toBe(target);
+    expect((await post(app, '/api/dev/advance', { untilMs: target - 20_000 })).status).toBe(200);
+    expect(game.engine.current.nowMs).toBe(target);
+  });
+
+  it('processes convoy arrival at the time it is due during a jump', async () => {
+    const { app, game } = boot(true);
+    const player = game.engine.createPlayer(() => undefined, 'solo');
+    if (!player.ok) throw new Error(player.error);
+    const state = game.engine.current;
+    const crew = Object.values(state.crews).find((c) => c.owner === player.playerId);
+    const hub = Object.values(state.districts).find((d) => d.kind === 'hub');
+    if (!crew || !hub) throw new Error('Missing crew or hub');
+    expect(
+      game.engine.acceptOrder(player.playerId, {
+        type: 'move',
+        carrierId: null,
+        crewIds: [crew.id],
+        to: hub.id,
+      }).ok,
+    ).toBe(true);
+    const arrivalTicks: number[] = [];
+    game.engine.onTick(({ nowMs, events }) => {
+      for (const { event } of events) {
+        if (event.kind === 'arrived') arrivalTicks.push(nowMs - event.at);
+      }
+    });
+    expect((await post(app, '/api/dev/advance', { hours: 24 })).status).toBe(200);
+    expect(arrivalTicks).toEqual([0]);
   });
 
   it('seeds bots and fast-forwards the game clock when enabled', async () => {

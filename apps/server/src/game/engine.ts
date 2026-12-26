@@ -68,7 +68,7 @@ function addCrew(
 }
 
 export type CreatePlayerResult =
-  { ok: true; playerId: Id } | { ok: false; error: 'world_full' | 'season_over' };
+  { ok: true; playerId: Id } | { ok: false; error: 'world_full' | 'season_finale' | 'season_over' };
 
 export interface StartSeasonOptions {
   readonly seed: number;
@@ -232,6 +232,9 @@ export class Engine {
   createPlayer(link: (playerId: Id) => void, crew?: string): CreatePlayerResult {
     this.tick();
     if (this.seasonOver) return { ok: false, error: 'season_over' };
+    if (this.state.season.finale || this.state.nowMs >= this.state.season.finaleStartMs) {
+      return { ok: false, error: 'season_finale' };
+    }
     const playerId = `p${String(Object.keys(this.state.players).length + 1)}`;
     let added: ReturnType<typeof addCrew>;
     try {

@@ -11,7 +11,7 @@ import {
   placeOrderResponseSchema,
   standingsResponseSchema,
 } from '@nexum/contracts';
-import { balance, eta, hashState, validateOrder } from '@nexum/sim';
+import { balance, eta, hashState, haulFuelFor, mainGood, toAtoms, validateOrder } from '@nexum/sim';
 import type { GameState, Order } from '@nexum/sim';
 import { createApp } from '../app.js';
 import { createGame } from './index.js';
@@ -54,7 +54,13 @@ interface Harness {
 }
 
 function boot(
-  opts: { dir?: string; clock?: { t: number }; heartbeatMs?: number; authMax?: number } = {},
+  opts: {
+    dir?: string;
+    clock?: { t: number };
+    heartbeatMs?: number;
+    authMax?: number;
+    waveBots?: boolean;
+  } = {},
 ): Harness {
   const dir = opts.dir ?? tempDir();
   const clock = opts.clock ?? { t: T0 };
@@ -67,6 +73,7 @@ function boot(
     cookieSecure: false,
     trustProxy: false,
     ...(opts.heartbeatMs ? { heartbeatMs: opts.heartbeatMs } : {}),
+    ...(opts.waveBots ? { bots: { enabled: true, count: 6, min: 6, arrivalCap: 16 } } : {}),
     authLimit: { max: opts.authMax ?? 1000, windowMs: 60_000 },
   });
   games.push(game);
@@ -111,7 +118,193 @@ async function register(h: Harness, username: string, password = 'correct horse'
   return { token: tokenOf(res), ...body };
 }
 
+describe('public bot play styles', () => {
+  it('describes the seeded and arriving factions without attributing a bot style to an account', async () => {
+    const h = boot({ waveBots: true });
+    h.game.tickOnce();
+    const player = await register(h, 'styles_reader');
+    const get = async () =>
+      meResponseSchema.parse(
+        await (await h.call('GET', '/api/me', { token: player.token })).json(),
+      );
+    const before = await get();
+    const find = (name: string, snapshot = before) =>
+      Object.entries(snapshot.names).find(([, label]) => label === name)?.[0] ?? '';
+    expect(before.botStyles?.[player.playerId]).toBeUndefined();
+    expect(before.botStyles?.[find('Iron Orchard')]).toEqual({
+      role: 'turtle',
+      style: expect.stringContaining('Crew Quarters'),
+      motto: 'Dig in. Outlast them.',
+    });
+    expect(before.botStyles?.[find('Red Kestrels')]?.style).toContain('ambushes');
+    expect(find('Lantern Exchange')).toBe('');
+    h.clock.t += 12 * 3_600_000;
+    h.game.tickOnce();
+    const after = await get();
+    expect(after.botStyles?.[find('Lantern Exchange', after)]).toEqual({
+      role: 'merchant',
+      style: expect.stringContaining('small contracts'),
+      motto: expect.any(String),
+    });
+  });
+});
+
+describe('hub pickup persistence', () => {
+  it('restores both legs of a single paid pickup without duplicating cargo, fuel or receipts', async () => {
+    let h = boot();
+    const owner = await register(h, 'goods_owner');
+    const rival = await register(h, 'goods_rival');
+    const view = async (token = owner.token) =>
+      meResponseSchema.parse(await (await h.call('GET', '/api/me', { token })).json()).view;
+    const send = (order: Order) =>
+      h.call('POST', '/api/orders', { token: owner.token, body: { order } });
+    const feed = async (token = owner.token) =>
+      feedResponseSchema
+        .parse(await (await h.call('GET', '/api/feed?since=0', { token })).json())
+        .items.map(({ event }) => event);
+    const first = await view();
+    const home = Object.values(h.game.engine.current.districts).find(
+      (d) => d.owner === owner.playerId,
+    );
+    const hub = Object.values(first.districts).find((d) => d.relation === 'hub');
+    const van = Object.values(first.carriers).find(
+      (c) => c.owner === owner.playerId && c.kind === 'van',
+    );
+    const crew = Object.values(first.crews).find((c) => c.owner === owner.playerId);
+    if (!home || !hub || !van || !crew) throw new Error('Missing pickup fixtures');
+    const good = mainGood(home.kind) === 'parts' ? 'data' : 'parts';
+    const price = first.markets[hub.id]?.[good].civic.ask;
+    if (!price) throw new Error('No civic price');
+    const qty = 8;
+    expect(
+      (await send({ type: 'market.place', hub: hub.id, side: 'buy', good, qty, price })).status,
+    ).toBe(202);
+    expect(
+      (
+        await send({
+          type: 'haul.fetch',
+          hub: hub.id,
+          carrierId: van.id,
+          crewId: crew.id,
+          good,
+          qty,
+          makeRoom: 'supplies',
+        })
+      ).status,
+    ).toBe(202);
+    const depart = await view();
+    const outbound = Object.values(depart.movements).find((m) => m.hubCollection);
+    if (!outbound) throw new Error('No outbound collector');
+    const prepaid = haulFuelFor('van', outbound.lengthM, true);
+    expect(depart.self.stash[hub.id]?.[good]).toBe(toAtoms(qty));
+    expect((await view(rival.token)).movements[outbound.id]).toBeUndefined();
+    expect(depart.districts[home.id]).toMatchObject({
+      warehouse: { power: home.warehouse.power - prepaid },
+    });
+
+    const restart = () => {
+      const before = hashState(h.game.engine.current);
+      h.game.stop();
+      h = boot({ dir: h.dir, clock: h.clock });
+      expect(hashState(h.game.engine.current)).toBe(before);
+    };
+    restart();
+    h.clock.t = outbound.arriveMs;
+    h.game.tickOnce();
+    const loaded = await view();
+    expect(loaded.self.stash[hub.id]?.[good]).toBe(0);
+    const inbound = Object.values(loaded.movements).find((m) => m.kind === 'haul');
+    if (!inbound) throw new Error('No loaded return');
+    expect(inbound).toMatchObject({
+      from: hub.id,
+      to: home.id,
+      carrierId: van.id,
+      cargo: { [good]: toAtoms(qty) },
+    });
+    restart();
+    h.clock.t = inbound.arriveMs;
+    h.game.tickOnce();
+    const done = await view();
+    expect(done.self.stash[hub.id]?.[good]).toBe(0);
+    expect(done.districts[home.id]).toMatchObject({
+      warehouse: { [good]: home.warehouse[good] + toAtoms(qty) },
+    });
+    expect(done.carriers[van.id]?.loc).toEqual({ at: home.id });
+    const receipt = (await feed()).filter((e) => e.data['hubCollection']);
+    expect(receipt).toHaveLength(1);
+    expect(receipt[0]).toMatchObject({
+      actors: [owner.playerId],
+      data: { hubCollection: { status: 'collected', good, qty } },
+    });
+    expect((await feed(rival.token)).some((e) => e.data['hubCollection'])).toBe(false);
+  });
+});
+
+describe('crew kit purchases', () => {
+  it('accepts a legal purchase once, persists the kit and debit, and keeps the event private', async () => {
+    const h = boot();
+    const owner = await register(h, 'kit_owner');
+    const rival = await register(h, 'kit_rival');
+    const crew = Object.values(h.game.engine.current.crews).find((c) => c.owner === owner.playerId);
+    if (!crew || !('at' in crew.loc)) throw new Error('No starter crew');
+    const districtId = crew.loc.at;
+    const kit = { pattern: 'breach', tier: 1 } as const;
+    const order = { type: 'crew.equip', districtId, crewId: crew.id, ...kit } as const;
+    const submit = (token: string, proposed: Order) =>
+      h.call('POST', '/api/orders', { token, body: { order: proposed } });
+    const getView = async (test: Harness, token: string) =>
+      meResponseSchema.parse(await (await test.call('GET', '/api/me', { token })).json()).view;
+    const getFeed = async (token: string) =>
+      feedResponseSchema.parse(await (await h.call('GET', '/api/feed', { token })).json()).items;
+
+    const locked = await submit(owner.token, order);
+    expect(errorResponseSchema.parse(await locked.json()).error).toBe('workshop_level_required');
+    const wrongOwner = await submit(rival.token, order);
+    expect(errorResponseSchema.parse(await wrongOwner.json()).error).toBe('not_owner');
+    expect(
+      (await submit(owner.token, { type: 'build', districtId, building: 'workshop' })).status,
+    ).toBe(202);
+    h.clock.t += 15 * 60_000;
+    h.game.tickOnce();
+
+    const before = await getView(h, owner.token);
+    expect((await submit(owner.token, order)).status).toBe(202);
+    const duplicate = await submit(owner.token, order);
+    expect(errorResponseSchema.parse(await duplicate.json()).error).toBe('kit_tier_sequence');
+    const after = await getView(h, owner.token);
+    expect(after.self.credits).toBe(before.self.credits - toAtoms(300));
+    expect(after.crews[crew.id]?.kit).toEqual(kit);
+    expect((await getView(h, rival.token)).crews[crew.id]).toBeUndefined();
+    expect(
+      (await getFeed(owner.token)).filter((e) => e.event.kind === 'crew.equipped'),
+    ).toHaveLength(1);
+    expect((await getFeed(rival.token)).some((e) => e.event.kind === 'crew.equipped')).toBe(false);
+
+    h.game.stop();
+    const resumed = boot({ dir: h.dir, clock: h.clock });
+    const saved = await getView(resumed, owner.token);
+    expect(saved.crews[crew.id]?.kit).toEqual(kit);
+    expect(saved.self.credits).toBe(after.self.credits);
+  });
+});
+
 describe('accounts', () => {
+  it('explains why new players cannot join during the finale and lets existing players sign in', async () => {
+    const h = boot();
+    await register(h, 'first_crew');
+    h.clock.t = h.game.engine.current.season.finaleStartMs;
+    const late = await h.call('POST', '/api/auth/register', {
+      body: { username: 'late_crew', password: 'correct horse' },
+    });
+    expect(late.status).toBe(409);
+    expect(errorResponseSchema.parse(await late.json()).error).toBe('season_finale');
+    expect(h.game.store.countAccounts()).toBe(1);
+    const login = await h.call('POST', '/api/auth/login', {
+      body: { username: 'first_crew', password: 'correct horse' },
+    });
+    expect(login.status).toBe(200);
+  });
+
   it('registers, reads /me, logs out and logs back in', async () => {
     const h = boot();
     const res = await h.call('POST', '/api/auth/register', {
@@ -308,6 +501,53 @@ describe('fog and standings', () => {
 });
 
 describe('orders', () => {
+  it('validates Garage sales through the API and reloads the purchased specialists', async () => {
+    const h = boot();
+    const { token, playerId } = await register(h, 'Ada');
+    const other = await register(h, 'Bob');
+    const homeId = Object.values(h.game.engine.current.districts).find(
+      (d) => d.owner === playerId,
+    )?.id;
+    if (!homeId) throw new Error('no home district');
+    const buy = (kind: 'lockbox' | 'mule') =>
+      h.call('POST', '/api/orders', {
+        token,
+        body: { order: { type: 'carrier.buy', districtId: homeId, kind } },
+      });
+    const withoutGarage = await buy('lockbox');
+    expect(withoutGarage.status).toBe(400);
+    expect(errorResponseSchema.parse(await withoutGarage.json()).error).toBe('garage_required');
+    const { players, districts } = h.game.engine.current;
+    const player = players[playerId];
+    const home = districts[homeId];
+    if (!home || !player) throw new Error('no player or home district');
+    home.buildings.push({ type: 'garage', level: 1 });
+    player.credits = toAtoms(2000);
+    expect((await buy('lockbox')).status).toBe(202);
+    expect((await buy('mule')).status).toBe(202);
+    const duplicate = await buy('mule');
+    expect(duplicate.status).toBe(400);
+    expect(errorResponseSchema.parse(await duplicate.json()).error).toBe('too_many_carriers');
+    const otherView = meResponseSchema.parse(
+      await (await h.call('GET', '/api/me', { token: other.token })).json(),
+    );
+    expect(Object.values(otherView.view.carriers).map((c) => c.kind)).toEqual(['van']);
+    h.game.stop();
+    games.splice(games.indexOf(h.game), 1);
+    const resumed = boot({ dir: h.dir, clock: h.clock });
+    const me = meResponseSchema.parse(
+      await (await resumed.call('GET', '/api/me', { token })).json(),
+    );
+    expect(Object.values(me.view.carriers).map((c) => c.kind)).toEqual(['van', 'lockbox', 'mule']);
+    expect(me.view.self.credits).toBe(
+      toAtoms(2000 - balance.carrierShop.lockbox.credits - balance.carrierShop.mule.credits),
+    );
+    const feed = feedResponseSchema.parse(
+      await (await resumed.call('GET', '/api/feed?since=0', { token })).json(),
+    );
+    expect(feed.items.filter((i) => i.event.kind === 'carrier.bought')).toHaveLength(2);
+  });
+
   it('accepts an order, rejects an invalid one with its code, and resolves it as time passes', async () => {
     const h = boot();
     const { token, playerId } = await register(h, 'Ada');
@@ -622,6 +862,48 @@ describe('persistence', () => {
 });
 
 describe('live updates', () => {
+  it('rebinds the same login to its new city, closes old subscriptions, and refuses a stale draft', async () => {
+    const h = boot({ waveBots: true });
+    h.game.tickOnce();
+    const player = await register(h, 'rollover_reader');
+    const era = h.game.engine.current.season;
+    const original = await h.call('GET', '/api/stream', { token: player.token });
+    expect(h.game.hub.size).toBe(1);
+    h.clock.t = era.endMs;
+    h.game.tickOnce();
+    expect(h.game.seasons.number()).toBe(2);
+    expect(h.game.hub.size).toBe(0);
+    expect(await original.text()).toContain(`"playerId":"${player.playerId}"`);
+
+    const next = meResponseSchema.parse(
+      await (await h.call('GET', '/api/me', { token: player.token })).json(),
+    );
+    expect(next.account).toEqual(player.account);
+    expect(next.playerId).not.toBe(player.playerId);
+    const { order } = walk(h.game.engine.current, next.playerId);
+    const stale = await h.call('POST', '/api/orders', {
+      token: player.token,
+      body: { order, seasonStartMs: era.startMs },
+    });
+    expect(stale.status).toBe(409);
+    expect(errorResponseSchema.parse(await stale.json()).error).toBe('season_changed');
+    expect(
+      (
+        await h.call('POST', '/api/orders', {
+          token: player.token,
+          body: { order, seasonStartMs: next.view.season.startMs },
+        })
+      ).status,
+    ).toBe(202);
+
+    const fresh = await h.call('GET', '/api/stream', { token: player.token });
+    const reader = fresh.body?.getReader();
+    if (!reader) throw new Error('Expected new live stream');
+    const hello = await reader.read();
+    expect(new TextDecoder().decode(hello.value)).toContain(`"playerId":"${next.playerId}"`);
+    await reader.cancel();
+  });
+
   it('streams per-player events and ticks over SSE, and cleans up on disconnect', async () => {
     const h = boot({ heartbeatMs: 30 });
     const { token, playerId } = await register(h, 'Ada');

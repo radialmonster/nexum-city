@@ -5,7 +5,7 @@ export type HubItem = FeedItem & { readonly audience?: readonly string[] | undef
 
 export interface Subscriber {
   readonly playerId: string;
-  /** Ends the connection (server shutdown). */
+  /** Ends the connection (server shutdown or a new season). */
   readonly close: () => void;
   readonly send: (event: 'tick' | 'game' | 'heartbeat', data: unknown, id?: number) => void;
 }

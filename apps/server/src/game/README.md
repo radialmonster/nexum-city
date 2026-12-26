@@ -41,6 +41,18 @@ Errors are `{ok:false, error, ...}` with a typed code (the sim's order codes plu
 `BOTS_ENABLED` (true), `BOT_COUNT` (6) and `BOT_MIN` (2); see Bots. `SEASON_DAYS` (7), `SEASON_BREAK_HOURS` (0) and
 `TICK_LOG_MINUTES` (15, 0 turns the summary off); see Seasons and Ops.
 
+## Local test clock
+
+Start the server with `DEV_SEED=true`, a separate `DATA_DIR`, and a free `PORT` to test on a copy of a running save. The test server listens on `127.0.0.1`. After signing in, the game shows **+15 min**, **+1 hour**, and **+6 hours** above the map. **Next timer** can jump right to your next construction, arrival, settlement, crew readiness, ambush expiry or contract deadline when an exact time is known. Each jump processes orders, season transitions, and scheduled bot check-ins. The clock is saved with the test world, and a jump past the season end starts the next season in that copy.
+
+Set `DEV_BOT_ARRIVAL_CAP=16` to keep the first `BOT_COUNT` crews and add one bot every 12 game hours until 16 are active or the finale closes registration. This only applies with `DEV_SEED=true` and does not retire bots when a player joins. The schedule is based on the season start, so an older save may catch up with several arrivals at once. Use a fresh test world to watch them arrive one by one.
+
+Use `DEV_CLOCK_RATE=48` with a dedicated test save to let the local clock run at 48 game seconds per wall second. A seven-day season takes about 3½ real hours and the 12-game-hour bot arrivals are about 15 real minutes apart. The banner shows the rate. Default is 1× and this setting has no effect with `DEV_SEED=false`.
+
+After building the workspaces, `node scripts/local-season-report.mjs PATH_TO_NEXUM.DB` reads a local SQLite save without changing it. It reports the latest snapshot's standings and bot orders and outcomes, including time to first expansion and activity by game day. To capture the completed-season details before the next season clears the event log, set a nonzero `SEASON_BREAK_HOURS` and use `--watch-minutes=220` on a new 48× seven-day run. Redirect stdout to keep the JSON report. Human account names and credentials are not read.
+
+`node scripts/real-time-playtest.mjs 96 42` runs a full season in a disposable save with the real tick loop. It does not call the clock-advance endpoint. Two scripted accounts join midseason and play ordinary visible orders at 12- or 24-game-hour visits. They can accept a starter and send a later stash pickup. The test prints those receipts, the frozen winner, holdings, script visits and rejected orders, then cleans up the temporary server and database. At 96×, allow about 105 wall minutes. Add `--through-rollover` to allow another 15 minutes at 96× and verify both accounts have new plots while still signed in. This measures technical behavior and two sample routines, not human retention or faction balance.
+
 ## Bots (`bots/`)
 
 Bots are real sim players with no login: a row in the `bots` table (migration 2: kind, crew name,
@@ -51,21 +63,22 @@ runs after every tick:
   `bots/view.ts` turns that view into a fogged `GameState` lookalike, because the sim's `BOTS`
   functions take a `GameState`. The orders go through the contract schema and `Engine.acceptOrder`
   (the `POST /orders` path), so they are validated and written to the inputs log and survive a
-  restart. The sim bots do not check affordability, so many proposals (builds, recruits) come back
-  `insufficient_goods`; these are counted in `stats.rejected` and logged at debug level.
-- **Schedule.** `bots/schedule.ts`: each bot visits about 5 (raider), 6 (merchant) or 8 (turtle)
-  times a day, the gap seeded from the world seed, player id and visit number with a 0.6x to 1.4x
+  restart. Bots budget their orders from their player view. The server still validates each order as state changes, and rejections are counted in `stats.rejected` and logged at debug level.
+- **Schedule.** `bots/schedule.ts`: about 5 hours between raider and hunter visits, 6 between merchant visits and 8 between turtle visits. The gap is seeded from the world seed, player id and visit number with a 0.6x to 1.4x
   jitter. The next visit is stored in `bots.next_checkin_ms`, so restarts keep the rhythm.
-- **Personalities.** Raider, Turtle and Merchant (`bots/personalities.ts`) have cyberpunk crew
-  names and mottos and a theme faction role. `BOT_COUNT` bots start (mix: raider, turtle,
-  merchant, raider, merchant, turtle).
+- **Personalities.** Raider, Turtle, Merchant and Hunter (`bots/personalities.ts`) have crew names, mottos and faction colors. Some named crews use distinct strategies within their role. Six bots start by default (two raiders, two turtles, one merchant and one hunter), and each wave adds the least represented role, breaking ties in roster order.
 - **Retirement.** Each human account lowers the target by one, down to `BOT_MIN`. At most one bot
   retires per game hour, from the most common personality, lowest score first. A retired bot stops
   acting but keeps its districts, crews and score as a dormant crew that players can raid.
 - **Known gap.** The view adapter fills only the fields the current sim bots read (districts,
   crews, carriers, movements, public books' reference price and depth, stash, graph). A new sim
   bot that reads other fields (for example other players' credits) sees empty values there.
-  Standings and the district panel still show player ids, not crew names.
+- **Supply handoffs.** An outbound bot construction haul carries an internal marker in its
+  ordinary durable order. On boot the runner loads any unhandled arrivals, including arrivals
+  replayed during catch-up. The cursor is written before starting the follow-up to avoid
+  duplicating market orders, and actors still need their own ready crew, usable van and market
+  stock. A crash partway through the separate market orders does not retry that batch. Any
+  goods actually purchased remain in the bot's normal stash.
 
 ## Arrival events
 
@@ -79,7 +92,7 @@ kestrel_9 founded Kestrel Yard on the east frontier". The sim keeps the frontier
 ## Seasons (`seasons.ts`)
 
 A season is `SEASON_DAYS` long (default 7) with a 48 h finale. Registration closes in the finale
-(`world_full`) and during the break (`season_over`). When the clock passes the end the engine freezes
+(`season_finale`) and during the break (`season_over`). When the clock passes the end the engine freezes
 at `endMs` and refuses orders and joins (`season_over`). `SeasonManager.check()`, run after every tick,
 then:
 
@@ -91,6 +104,8 @@ then:
 Accounts, sessions and the `seasons` archive carry over. An account that finds no free plot gets a
 `pending:<id>` player id and no crew. All state needed to resume is in the database, so a restart in
 the middle of a break carries on. `GET /api/seasons` lists the archive (the client's "Hall of fame").
+
+Live subscriptions close when the active city changes, before the first update for the new city is delivered. The client reconnects using the same login, which may now correspond to a different crew ID. It clears old orders, selections and activity together. The game client includes its `seasonStartMs` when submitting an order and the server returns `409 season_changed` if a new city has opened in the meantime. Older local scripts that only pass `order` can still use the endpoint.
 
 ## Snapshot versions and old inputs
 
@@ -116,6 +131,12 @@ A state too old to archive is logged and skipped. We never replay old inputs und
   `docker compose exec app node apps/server/dist/backup-cli.js`.
 - Compose: `restart: unless-stopped`, a healthcheck on `/api/health`, json-file logs capped at 5 x 10 MB,
   `mem_limit: 256m` (about 22 MiB used with a small world).
+
+### Season rollover load check
+
+After `npm run typecheck`, run `node scripts/season-rollover-load.mjs` from the project root. It runs seeds 7, 11 and 42 by default. Use `node scripts/season-rollover-load.mjs --seasons=2 7` for a shorter run. Each seed gets a temporary SQLite database, a seven-day season, a six-hour break, half-hour simulated ticks, and bot waves from six to ten. It registers ten new accounts per season over the real in-process Hono API and keeps each original login cookie through every rotation. It does not open a listen socket or touch a configured save.
+
+The check asserts one archive per completed season, finale and break refusals, an exact frozen-state hash after one mid-break reopen, correct account remapping, and old SSE streams reaching EOF without any new-city messages. It exercises stale and current season-stamped orders against the same legal command, then reads back the accepted change on the new map. Each seed prints a JSON summary with account, archive and peak-player counts and tick, bot and invariant errors. The three-seed default run completed nine rotations, reached 40 players per seed, and verified 27 each of stream closures, stale-draft refusals, and fresh commands. All three mid-break hashes matched, with no tick, bot or invariant errors.
 
 ### Restore
 

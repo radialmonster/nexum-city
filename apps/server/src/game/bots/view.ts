@@ -77,12 +77,12 @@ export function stateFromView(view: PlayerView): GameState {
       };
     } else if (d.relation === 'remembered') {
       const owner: Owner = d.lastKnownOwner ?? 'neutral';
-      districts[d.id] = { ...base, owner, frontier: owner === 'neutral' ? 'open' : 'built' };
+      districts[d.id] = { ...base, owner, frontier: 'built' };
     } else {
       districts[d.id] = {
         ...base,
         owner: d.owner,
-        frontier: d.owner === 'neutral' ? 'open' : 'built',
+        frontier: d.open ? 'open' : 'built',
         ...(d.protected ? { protectedUntilMs: view.nowMs + 1 } : {}),
       };
     }

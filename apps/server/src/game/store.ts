@@ -244,6 +244,17 @@ export class Store {
 
   // ---- events
 
+  /** On boot only: recover follow-ups even when sim catch-up completed the outbound trip. */
+  botSupplyArrivalsAfter(seq: number, seasonStartMs: number): StoredEvent[] {
+    const rows = this.q(
+      "SELECT seq, json FROM events WHERE seq > ? AND at_ms >= ? AND kind = 'arrived' AND json_extract(json, '$.data.botSupplyTrip') = 1 ORDER BY seq",
+    ).all(seq, seasonStartMs) as Row[];
+    return rows.map((row) => ({
+      seq: Number(row['seq']),
+      event: JSON.parse(String(row['json'])) as SimEvent,
+    }));
+  }
+
   /** Stores events (ignoring ones already stored, so replay is idempotent); returns each with its seq. */
   insertEvents(
     events: readonly SimEvent[],
@@ -376,12 +387,12 @@ export class Store {
   }
 
   /** Public crew names by player id: usernames, overridden by bot crew names. */
-  crewNames(): Record<string, string> {
+  crewNames(bots: readonly BotRow[] = this.allBots()): Record<string, string> {
     const out: Record<string, string> = {};
     for (const r of this.q('SELECT player_id, username FROM accounts').all() as Row[]) {
       out[String(r['player_id'])] = String(r['username']);
     }
-    for (const b of this.allBots()) out[b.playerId] = b.name;
+    for (const b of bots) out[b.playerId] = b.name;
     return out;
   }
 

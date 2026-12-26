@@ -267,7 +267,8 @@ describe('season lifecycle', () => {
     const late = await h.call('POST', '/api/auth/register', {
       body: { username: 'Cyrus', password: 'correct horse' },
     });
-    expect(late.status).toBe(503);
+    expect(late.status).toBe(409);
+    expect(await late.json()).toMatchObject({ error: 'season_finale' });
 
     // The end: the default break is 0, so the next season starts in the same pass.
     h.clock.t = T0 + 7 * DAY + 5_000;
@@ -349,6 +350,19 @@ describe('season lifecycle', () => {
 });
 
 describe('health and the tick loop', () => {
+  it('uses wall lag for the watchdog even when the test world runs faster', async () => {
+    let wall = 0;
+    const h = boot({ extra: { tickWallNow: () => wall } });
+    h.game.tickOnce();
+    h.clock.t += 100_000;
+    wall += 2000;
+    const response = await h.call('GET', '/api/health');
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ ok: true, tickLagMs: 2000 });
+    wall += 60_000;
+    expect((await h.call('GET', '/api/health')).status).toBe(503);
+  });
+
   it('reports counts and timings without secrets, and 503s on a stale tick', async () => {
     const h = boot();
     await register(h, 'Ada');
