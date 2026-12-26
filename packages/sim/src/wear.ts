@@ -1,7 +1,7 @@
 import { balance, MS_PER_MINUTE } from './balance.js';
 import { emit, schedule, type Ctx } from './ctx.js';
 import { buildingLevel } from './production.js';
-import type { Carrier, District } from './types.js';
+import type { Carrier, District, PurchasableCarrierKind } from './types.js';
 import type { System } from './systems.js';
 
 /**
@@ -32,7 +32,9 @@ export function wornMs(baseMs: number, wear: number): number {
   return slow === 0 ? baseMs : Math.ceil((baseMs * 100) / (100 - slow));
 }
 
-function garageLevelAt(district: District | undefined): number {
+type GarageDistrict = Pick<District, 'kind' | 'buildings'>;
+
+function garageLevelAt(district: GarageDistrict | undefined): number {
   return district && district.kind !== 'hub' ? buildingLevel(district, 'garage') : 0;
 }
 
@@ -74,9 +76,14 @@ export function wearCarrier(ctx: Ctx, carrier: Carrier | undefined, points: numb
 }
 
 /** Runner price at a district: the Garage there takes a slice off per level. */
-export function runnerPrice(district: District): number {
+export function runnerPrice(district: GarageDistrict): number {
   const off = Math.min(100, balance.wear.garageRunnerDiscountPercent * garageLevelAt(district));
   return Math.floor((balance.runner.credits * (100 - off)) / 100);
+}
+
+/** Credit price of a purchasable carrier. Only the Runner receives a Garage discount. */
+export function carrierPrice(kind: PurchasableCarrierKind, district: GarageDistrict): number {
+  return kind === 'runner' ? runnerPrice(district) : balance.carrierShop[kind].credits;
 }
 
 export const wearSystem: System = {

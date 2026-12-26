@@ -39,6 +39,26 @@ describe('fuelFor', () => {
 });
 
 describe('fuel on an order', () => {
+  it('lets a Mule with only 70% of a Van’s required power haul on the same route', () => {
+    const s = clone(s0);
+    const district = s.districts['d2_1'];
+    const carrier = s.carriers[van];
+    if (!district || !carrier) throw new Error('scenario assets missing');
+    const probe = step(s, [haul], s.nowMs + 1);
+    const vanMovement = Object.values(probe.state.movements)[0];
+    if (!vanMovement?.fuel) throw new Error('scenario haul did not show Van fuel');
+    for (const d of Object.values(s.districts)) d.warehouse.power = 0;
+    const muleFuel = fuelFor('mule', vanMovement.lengthM);
+    expect(muleFuel).toBeCloseTo(vanMovement.fuel * 0.7, 0);
+    district.warehouse.power = muleFuel;
+    expect(err(s)).toBe('no_fuel');
+    carrier.kind = 'mule';
+    expect(err(s)).toBeNull();
+    const result = step(s, [haul], s.nowMs + 1);
+    expect(result.state.districts[district.id]?.warehouse.power).toBe(0);
+    expect(Object.values(result.state.movements)[0]?.fuel).toBe(muleFuel);
+  });
+
   it('accepts a van haul that has power and burns it when ordered', () => {
     expect(err(s0)).toBeNull();
     const r = step(s0, [haul], s0.nowMs + 1);

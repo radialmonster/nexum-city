@@ -65,6 +65,31 @@ export function shortestRoute(graph: Graph, from: Id, to: Id): Route | null {
   return { route: route.reverse(), lengthM: dist.get(to) as number };
 }
 
+/** Shortest route avoiding these undirected streets, with the normal deterministic tie-break. */
+export function shortestRouteAvoiding(
+  graph: Graph,
+  from: Id,
+  to: Id,
+  edges: readonly (readonly [Id, Id])[],
+): Route | null {
+  if (edges.length === 0) return shortestRoute(graph, from, to);
+  const blocked = new Map<Id, Set<Id>>();
+  const add = (a: Id, b: Id): void => {
+    const neighbours = blocked.get(a);
+    if (neighbours) neighbours.add(b);
+    else blocked.set(a, new Set([b]));
+  };
+  for (const [a, b] of edges) {
+    add(a, b);
+    add(b, a);
+  }
+  return shortestRoute(
+    { ...graph, edges: graph.edges.filter((e) => !blocked.get(e.a)?.has(e.b)) },
+    from,
+    to,
+  );
+}
+
 export function travelMs(lengthM: number, carrier: CarrierKind, wear = 0): number {
   return wornMs(Math.ceil((lengthM / balance.carriers[carrier].speed) * MS_PER_MINUTE), wear);
 }

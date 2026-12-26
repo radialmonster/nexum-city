@@ -166,6 +166,38 @@ describe('strikes', () => {
     expect(checkInvariants(r.state)).toEqual([]);
   });
 
+  it('lets a Lockbox halve theft while keeping destruction and wear rules', () => {
+    const w = haulWorld();
+    const state = ambushed(w);
+    setStrength(state, 'p1', 500);
+    setStrength(state, 'p2', 1);
+    const carrier = state.carriers[vanOf(state, 'p2')];
+    if (!carrier || w.haul.type !== 'haul') throw new Error('scenario carrier or haul missing');
+    const parts = balance.carriers.lockbox.cargo;
+    const order = { ...w.haul, cargo: { parts } };
+    const van = runHaul(state, order);
+    carrier.kind = 'lockbox';
+    const lockbox = runHaul(state, order);
+    interface Losses {
+      stolen: { parts: number };
+      destroyed: { parts: number };
+    }
+    const vanHit = van.events.find((e) => e.kind === 'raid.hit')?.data as Losses | undefined;
+    const lockboxHit = lockbox.events.find((e) => e.kind === 'raid.hit')?.data as
+      Losses | undefined;
+    if (!vanHit || !lockboxHit) throw new Error('expected successful raids against both carriers');
+    expect(lockboxHit.stolen.parts).toBeCloseTo(vanHit.stolen.parts / 2, 6);
+    expect(lockboxHit.destroyed.parts).toBeCloseTo(
+      ((parts - lockboxHit.stolen.parts) * balance.raid.destroyPercent) / 100,
+      6,
+    );
+    const hitAt = lockbox.events.find((e) => e.kind === 'raid.hit')?.at;
+    if (hitAt === undefined) throw new Error('expected a Lockbox hit timestamp');
+    const hitState = step(state, [{ actorId: 'p2', order, atMs: state.nowMs + 1 }], hitAt).state;
+    expect(hitState.carriers[carrier.id]?.wear).toBe(balance.wear.perStrike);
+    expect(checkInvariants(lockbox.state)).toEqual([]);
+  });
+
   it('conserves goods: sent = delivered + stolen + destroyed', () => {
     const w = haulWorld();
     const state = ambushed(w);

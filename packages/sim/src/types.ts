@@ -8,6 +8,24 @@ export type Good = (typeof GOODS)[number];
 /** Goods counts in atoms (see `ATOMS_PER_UNIT`). */
 export type Goods = Record<Good, number>;
 
+export interface SellOnArrival {
+  good: Good;
+  /** Minimum sale price in centi-credits per whole unit. */
+  minPrice: number;
+}
+
+export interface HubCollection {
+  good: Good;
+  /** Maximum whole units to collect from the owner's stash on arrival. */
+  qty: number;
+  makeRoom?: Good;
+}
+
+export type AutoSaleReport = SellOnArrival & { qty: number } & (
+    | { status: 'placed'; orderId: Id; remaining: number }
+    | { status: 'skipped'; reason: 'no_whole_goods' | 'market_unavailable' | OrderError }
+  );
+
 export const DISTRICT_KINDS = [
   'docks',
   'grid',
@@ -19,13 +37,33 @@ export const DISTRICT_KINDS = [
 ] as const;
 export type DistrictKind = (typeof DISTRICT_KINDS)[number];
 
-export const BUILDING_TYPES = ['workshop', 'depot', 'walls', 'watchtower', 'garage'] as const;
+export const BUILDING_TYPES = [
+  'workshop',
+  'depot',
+  'walls',
+  'watchtower',
+  'garage',
+  'quarters',
+] as const;
 export type BuildingType = (typeof BUILDING_TYPES)[number];
 
-export const CARRIER_KINDS = ['foot', 'van', 'hauler', 'runner'] as const;
+export const PURCHASABLE_CARRIER_KINDS = [
+  'runner',
+  'lockbox',
+  'mule',
+  'crewbus',
+  'lookout',
+] as const;
+export type PurchasableCarrierKind = (typeof PURCHASABLE_CARRIER_KINDS)[number];
+export const CARRIER_KINDS = ['foot', 'van', 'hauler', ...PURCHASABLE_CARRIER_KINDS] as const;
 export type CarrierKind = (typeof CARRIER_KINDS)[number];
 
 export type Stance = 'hold' | 'pullback';
+export interface ScoutIntel {
+  wallsLevel: number;
+  stance: Stance;
+  untilMs: number;
+}
 export type FrontierState = 'open' | 'surveying' | 'built';
 
 export type RngState = [number, number, number, number];
@@ -101,6 +139,14 @@ export interface Settling {
   completesAtMs: number;
 }
 
+/** One standby reserve, held in place until the first hostile siege starts at its target. */
+export interface ReservePlan {
+  from: Id;
+  target: Id;
+  crewId: Id;
+  carrierId: Id | null;
+}
+
 export interface Player {
   id: Id;
   /** Credits in atoms. */
@@ -129,6 +175,7 @@ export interface Player {
   jobs: JobOffer[];
   /** When the next job offer arrives (0 while the list is full). */
   jobNextMs: number;
+  reserve?: ReservePlan;
 }
 
 export type JobKind = 'courier' | 'salvage' | 'patrol';
@@ -152,6 +199,15 @@ export interface JobOffer {
 
 export type UnitLocation = { at: Id } | { movement: Id };
 
+export const CREW_KIT_PATTERNS = ['breach', 'bulwark'] as const;
+export const CREW_KIT_TIERS = [1, 2] as const;
+export type CrewKitPattern = (typeof CREW_KIT_PATTERNS)[number];
+export type CrewKitTier = (typeof CREW_KIT_TIERS)[number];
+export interface CrewKit {
+  pattern: CrewKitPattern;
+  tier: CrewKitTier;
+}
+
 export interface Crew {
   id: Id;
   owner: Id;
@@ -159,6 +215,8 @@ export interface Crew {
   loc: UnitLocation;
   /** The crew cannot act before this time (recruiting). */
   readyAtMs: number;
+  /** Permanent combat kit. Absent means none, including in existing saves. */
+  kit?: CrewKit;
 }
 
 export interface Carrier {
@@ -218,6 +276,15 @@ export interface ClearInfo {
   home: Id;
 }
 
+/** Server-only contingency route prevalidated at settlement dispatch. */
+export interface SettlementFallback {
+  target: Id;
+  route: Id[];
+  lengthM: number;
+}
+
+export type RecoveryReturn = 'vehicle' | 'foot';
+
 /** A group of units travelling together along a route. */
 export interface Movement {
   id: Id;
@@ -250,6 +317,30 @@ export interface Movement {
   sent?: number;
   /** Hauls only: the contract this haul delivers to (contracts board, M2). */
   contractId?: Id;
+  /** Hauls opting in at dispatch only: return once from the hub to the originating district. */
+  returnHome?: true;
+  /** An optional one-shot market listing funded only by the whole units this haul lands. */
+  sellOnArrival?: SellOnArrival;
+  /** The haul opted in to a route avoiding enemy ambushes spotted when it departed. */
+  avoidAmbushes?: true;
+  /** Inbound haul only. The selected other good can be discarded for the delivered cargo. */
+  makeRoom?: Good;
+  /** The empty outbound leg of a personal hub-stash pickup. */
+  hubCollection?: HubCollection;
+  /** Internal bot-only provenance. Not a public order option. */
+  botSupplyTrip?: true;
+  /** Prepaid fuel cost basis to add to any goods picked up at the hub. */
+  collectionFuelValue?: number;
+  /** The one-shot, prepaid, empty move back after a haul, with no further follow-up. */
+  emptyReturn?: true;
+  /** The one-shot prepaid fallback for a settlement's primary leg. */
+  settlementFallback?: SettlementFallback;
+  /** Redirected settlement leg. No further fallback or recall is possible. */
+  fallbackLeg?: true;
+  /** Vehicle sought by a pickup leg, retained internally on its return for the report. */
+  recoveryCarrierId?: Id;
+  /** The return of an attempted vehicle pickup. */
+  recoveryReturn?: RecoveryReturn;
   /** Street jobs only: the errand being run. */
   job?: JobOffer;
 }
@@ -450,8 +541,10 @@ export interface GameState {
   crews: Record<Id, Crew>;
   carriers: Record<Id, Carrier>;
   movements: Record<Id, Movement>;
-  /** `${playerId}|${districtId}` to the time the scout reveal ends. */
+  /** `${playerId}|${districtId}` to the time their scout or patrol sight ends. */
   reveals: Record<string, number>;
+  /** `${playerId}|${districtId}` to the expiry of precise intelligence from an actual scout. */
+  scoutReveals?: Record<string, number>;
   /** Capture bars by district id. */
   sieges: Record<Id, Siege>;
   season: Season;
@@ -493,11 +586,29 @@ export type Order =
       cargo: CargoRequest;
       /** Deliver this haul to a contract you have taken (`to` must be its hub). */
       contractId?: Id;
+      /** Take the open contract and depart with its exact cargo as a single order. */
+      acceptContract?: true;
+      /** For an owned district to hub haul, prepay one empty return trip on arrival. */
+      returnHome?: boolean;
+      /** Try to sell this cargo good once when an ordinary warehouse-to-hub haul lands. */
+      sellOnArrival?: SellOnArrival;
+      /** Plan around currently visible enemy ambush streets at dispatch. */
+      avoidAmbushes?: boolean;
+      makeRoom?: Good;
+      /** Internal scheduling provenance for a named bot's outbound supply trip. */
+      botSupplyTrip?: true;
     }
   | { type: 'build'; districtId: Id; building: BuildingType }
+  | ({
+      type: 'haul.fetch';
+      hub: Id;
+      crewId: Id;
+      carrierId: Id | null;
+      avoidAmbushes?: true;
+    } & HubCollection)
   | { type: 'siege'; carrierId: Id | null; crewIds: Id[]; target: Id }
   | { type: 'reinforce'; carrierId: Id | null; crewIds: Id[]; to: Id }
-  | { type: 'settle'; carrierId: Id | null; crewIds: Id[]; target: Id }
+  | { type: 'settle'; carrierId: Id | null; crewIds: Id[]; target: Id; fallbackTarget?: Id }
   | { type: 'raid'; carrierId: Id | null; crewIds: Id[]; a: Id; b: Id; hours: number }
   /**
    * Send crews to break up an enemy ambush you can see (in your `view.ambushes`). Without `crewIds`
@@ -509,8 +620,13 @@ export type Order =
   | { type: 'stance'; districtId: Id; stance: Stance }
   | { type: 'recall'; movementId: Id }
   | { type: 'recruit'; districtId: Id }
-  /** Buy a Runner for a district you own, paid from its warehouse and your credits. */
-  | { type: 'carrier.buy'; districtId: Id; kind: 'runner' }
+  /** Buy or upgrade a crew's kit while it is ready and garrisoned at its Workshop. */
+  | ({ type: 'crew.equip'; districtId: Id; crewId: Id } & CrewKit)
+  /** Buy a carrier with credits at an owned district. Specialists require a Garage. */
+  | { type: 'carrier.buy'; districtId: Id; kind: PurchasableCarrierKind }
+  | { type: 'carrier.recover'; carrierId: Id; crewId: Id }
+  | { type: 'reserve.plan'; target: Id; crewId: Id; carrierId: Id | null }
+  | { type: 'reserve.cancel' }
   | { type: 'market.place'; hub: Id; side: Side; good: Good; price: number; qty: number }
   | { type: 'market.cancel'; orderId: Id }
   /** Post a delivery job at a hub, escrowing `reward` whole credits. */
@@ -581,9 +697,25 @@ export const ORDER_ERRORS = [
   'bad_reward',
   'wrong_cargo',
   'too_many_carriers',
+  'garage_required',
+  'crew_not_garrisoned',
+  'district_besieged',
+  'workshop_level_required',
+  'kit_pattern_locked',
+  'kit_tier_sequence',
   'unknown_job',
   'reserved_contract',
   'no_fuel',
+  'return_home_unavailable',
+  'delivery_space_unavailable',
+  'hub_collection_unavailable',
+  'auto_sale_unavailable',
+  'invalid_fallback',
+  'fallback_committed',
+  'recovery_pending',
+  'no_clear_route',
+  'no_reserve',
+  'contract_too_late',
 ] as const;
 export type OrderError = (typeof ORDER_ERRORS)[number];
 
@@ -613,6 +745,11 @@ export type SimEventKind =
   | 'raid.repelled'
   | 'raid.evaded'
   | 'carrier.bought'
+  | 'crew.equipped'
+  | 'reserve.planned'
+  | 'reserve.cancelled'
+  | 'reserve.sent'
+  | 'reserve.missed'
   | 'carrier.worn'
   | 'carrier.repaired'
   | 'raid.spotted'

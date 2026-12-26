@@ -20,6 +20,16 @@ export function fuelUnitsFor(kind: CarrierKind, distM: number): number {
   return Math.ceil((fuelFor(kind, distM) * 100) / ATOMS_PER_UNIT) / 100;
 }
 
+/** Haul fuel in atoms, with one full return leg prepaid only when requested. */
+export function haulFuelFor(kind: CarrierKind, distM: number, returnHome = false): number {
+  return fuelFor(kind, distM) * (returnHome ? 2 : 1);
+}
+
+/** Whole-and-hundredths display for the full haul charge, rounded after adding both legs. */
+export function haulFuelUnitsFor(kind: CarrierKind, distM: number, returnHome = false): number {
+  return Math.ceil((haulFuelFor(kind, distM, returnHome) * 100) / ATOMS_PER_UNIT) / 100;
+}
+
 /** Takes `atoms` of power out of a store; returns the cost basis that went with it (centi-credits x atoms). */
 export function burnFuel(store: Goods, value: Goods, atoms: number): number {
   const cost = take(store, value, { parts: 0, power: atoms, data: 0, supplies: 0 });

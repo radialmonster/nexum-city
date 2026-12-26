@@ -284,6 +284,9 @@ function strike(ctx: Ctx, ambush: Movement, haul: Movement): void {
   const destroyedValue = emptyValue();
   for (const g of GOODS) {
     stolen[g] = wantTotal <= room ? want[g] : Math.floor((want[g] * room) / wantTotal);
+    if (haul.carrierKind === 'lockbox') {
+      stolen[g] = Math.floor((stolen[g] * balance.lockboxStolenPercent) / 100);
+    }
     const left = haul.cargo[g] - stolen[g];
     destroyed[g] = Math.floor((left * cfg.destroyPercent) / 100);
     // The cost basis follows the goods: the thief's share, the burned share, and what remains.

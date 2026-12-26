@@ -61,6 +61,14 @@ export function referenceValue(state: GameState, hub: Id, good: Good, qty: numbe
 
 export const depositFor = (reward: number): number => Math.floor((reward * C.depositPercent) / 100);
 
+/** The exact time from acceptance to the delivery deadline, including a custom starter window. */
+export function contractWindowMs(c: {
+  readonly hours: number;
+  readonly windowMs?: number | undefined;
+}): number {
+  return c.windowMs ?? c.hours * MS_PER_HOUR;
+}
+
 function participants(c: Contract, ...extra: Id[]): Id[] {
   const out: Id[] = [];
   for (const id of [
@@ -172,7 +180,7 @@ export function takeContract(ctx: Ctx, actorId: Id, contractId: Id): void {
   c.status = 'taken';
   c.taker = actorId;
   c.takenMs = state.nowMs;
-  c.dueMs = state.nowMs + (c.windowMs ?? c.hours * MS_PER_HOUR);
+  c.dueMs = state.nowMs + contractWindowMs(c);
   unschedule(state, (e) => e.kind === 'contract.due' && e.contractId === c.id);
   schedule(ctx, c.dueMs, { kind: 'contract.due', contractId: c.id });
   emit(ctx, 'contract.taken', participants(c, actorId), [c.hub], {

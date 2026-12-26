@@ -1,7 +1,9 @@
 import { ATOMS_PER_UNIT, MS_PER_HOUR, MS_PER_MINUTE, PROGRESS_SCALE, balance } from './balance.js';
 import { emit, schedule, unschedule, type Ctx } from './ctx.js';
+import { breachBonusPercent, bulwarkDefenceBonus } from './crew-kits.js';
 import { afterWarehouseChange, buildingLevel, emptyGoods } from './production.js';
 import { take } from './cost.js';
+import { triggerReserve } from './orders.js';
 import { nextFloat } from './rng.js';
 import { scheduleMend } from './raid.js';
 import { shortestRoute, travelMs } from './routing.js';
@@ -36,7 +38,7 @@ const ceilDiv = (a: bigint, b: bigint): bigint => (a + b - 1n) / b;
 
 /**
  * The defence a siege on `d` has to beat, in strength points: (garrison + neutral guard or
- * militia) x walls x stance. A neutral plot with no crews on it still has the guard, so "defence 0"
+ * militia + friendly Bulwark bonuses on Hold) x walls x stance. A neutral plot with no crews on it still has the guard, so "defence 0"
  * never happens. The neutral guard cannot be worn down: only the attackers lose strength.
  */
 export function siegeDefence(state: GameState, d: District): number {
@@ -104,10 +106,18 @@ function garrisonCrews(ctx: Ctx, d: District): Crew[] {
   });
 }
 
-/** Defence in 1/10000ths of a strength point: (garrison + militia) x walls x stance. */
+/** Defence in 1/10000ths of a strength point: (garrison + militia + kits) x walls x stance. */
 function defenceScaled(ctx: Ctx, d: District): number {
   const base = d.owner === 'neutral' ? balance.siege.neutralGuard : balance.siege.militia;
-  const units = strengthOf(garrisonCrews(ctx, d)) + base;
+  const garrison = garrisonCrews(ctx, d);
+  const holdKits = d.owner !== 'neutral' && d.stance === 'hold';
+  const bulwark = holdKits
+    ? bulwarkDefenceBonus(
+        garrison.filter((c) => c.owner === d.owner),
+        true,
+      )
+    : 0;
+  const units = strengthOf(garrison) + base + bulwark;
   const walls = 100 + balance.siege.wallsPercentPerLevel * buildingLevel(d, 'walls');
   const stance = d.stance === 'pullback' ? balance.siege.pullbackPercent : 100;
   return units * walls * stance;
@@ -115,14 +125,20 @@ function defenceScaled(ctx: Ctx, d: District): number {
 
 function computeRate(ctx: Ctx, s: Siege): SiegeRate {
   const d = ctx.state.districts[s.districtId] as District;
-  const attack = strengthOf(presentCrews(ctx, s));
+  const crews = presentCrews(ctx, s);
+  const attack = strengthOf(crews);
   if (attack <= 0) return { mode: 'down' };
   const leader = d.owner !== 'neutral' && d.owner === ctx.state.season.leaderId;
+  const walledRival =
+    d.owner !== 'neutral' && d.owner !== s.attacker && buildingLevel(d, 'walls') > 0;
   return {
     mode: 'up',
     a: attack * PERCENT_SQUARED,
     d: defenceScaled(ctx, d),
-    bonus: 100 + (leader ? balance.siege.leaderBonusPercent : 0),
+    bonus:
+      100 +
+      (leader ? balance.siege.leaderBonusPercent : 0) +
+      breachBonusPercent(crews, walledRival),
   };
 }
 
@@ -189,6 +205,7 @@ export function joinSiege(ctx: Ctx, districtId: Id, attacker: Id, crews: readonl
     breakSiege(ctx, s, 'replaced');
     s = undefined;
   }
+  const started = s === undefined;
   if (!s) {
     s = {
       districtId,
@@ -215,6 +232,9 @@ export function joinSiege(ctx: Ctx, districtId: Id, attacker: Id, crews: readonl
     s.stats.attackerStart += crew.strength;
   }
   refreshSiege(ctx, districtId);
+  if (started && s.rate.mode === 'up' && d.owner !== 'neutral') {
+    triggerReserve(ctx, d.owner, districtId);
+  }
 }
 
 function breakSiege(ctx: Ctx, s: Siege, reason: string): void {

@@ -1,7 +1,8 @@
 import { MS_PER_HOUR, MS_PER_MINUTE, balance, maxLevelOf, toAtoms } from './balance.js';
-import { runnerPrice, wearOf } from './wear.js';
+import { carrierPrice, wearOf } from './wear.js';
 import {
   cancelContract,
+  contractWindowMs,
   postContract,
   takeContract,
   validateCancel,
@@ -11,14 +12,24 @@ import {
 } from './contracts.js';
 import { buildCost, startConstruction } from './construction.js';
 import { emit, type Ctx } from './ctx.js';
+import { quoteCrewKit } from './crew-kits.js';
 import { jobTaken, resolveJob } from './jobs.js';
 import { cancelOrder, findOrder, placeOrder, validatePlace } from './market.js';
 import { take } from './cost.js';
-import { addFuelCost, burnFuel, fuelFor } from './fuel.js';
-import { afterWarehouseChange, buildingLevel, storeAt, valueStoreAt } from './production.js';
-import { shortestRoute, travelMs, type Route } from './routing.js';
+import { seenEnemyAmbushEdges } from './fog.js';
+import { addFuelCost, burnFuel, fuelFor, haulFuelFor } from './fuel.js';
+import {
+  afterWarehouseChange,
+  buildingLevel,
+  emptyGoods,
+  recruitSuppliesAt,
+  storeAt,
+  valueStoreAt,
+} from './production.js';
+import { shortestRoute, shortestRouteAvoiding, travelMs, type Route } from './routing.js';
 import { pickClearCrews, visibleAmbush } from './clear.js';
 import { endAmbush, isPlayerProtected } from './raid.js';
+import { isAvailableFrontier } from './settle.js';
 import { isProtected, refreshSiege } from './siege.js';
 import { placeCrew, recallMovement, startMovement } from './travel.js';
 import {
@@ -26,10 +37,14 @@ import {
   type BuildingType,
   type Carrier,
   type ClearInfo,
+  type Contract,
   type Crew,
+  type CrewKit,
   type District,
   type GameState,
+  type Good,
   type Goods,
+  type HubCollection,
   type Id,
   type Input,
   type JobOffer,
@@ -37,42 +52,61 @@ import {
   type MovementKind,
   type Order,
   type OrderError,
+  type PurchasableCarrierKind,
   type RaidInfo,
+  type ReservePlan,
+  type SellOnArrival,
+  type SettlementFallback,
   type Validation,
 } from './types.js';
 
+interface TravelPlan {
+  type: 'travel';
+  owner: Id;
+  kind: MovementKind;
+  carrier: Carrier | null;
+  crews: Crew[];
+  cargo: Goods;
+  /** Power atoms burned as fuel, drawn from the start store. */
+  fuel: number;
+  route: Route;
+  durationMs: number;
+  raid?: RaidInfo;
+  clear?: ClearInfo;
+  contractId?: Id;
+  /** A validated open contract to accept before launching this same departure. */
+  acceptContractId?: Id;
+  returnHome?: true;
+  sellOnArrival?: SellOnArrival;
+  avoidAmbushes?: true;
+  makeRoom?: Good;
+  hubCollection?: HubCollection;
+  botSupplyTrip?: true;
+  settlementFallback?: SettlementFallback;
+  recoveryCarrierId?: Id;
+  job?: JobOffer;
+}
+
 /** An order that passed validation, with everything needed to apply it. */
 type Plan =
-  | {
-      type: 'travel';
-      owner: Id;
-      kind: MovementKind;
-      carrier: Carrier | null;
-      crews: Crew[];
-      cargo: Goods;
-      /** Power atoms burned as fuel, drawn from the start store. */
-      fuel: number;
-      route: Route;
-      durationMs: number;
-      raid?: RaidInfo;
-      clear?: ClearInfo;
-      contractId?: Id;
-      job?: JobOffer;
-    }
+  | TravelPlan
   | { type: 'build'; district: District; building: BuildingType }
   | { type: 'stance'; district: District; stance: 'hold' | 'pullback' }
   | { type: 'recall'; movement: Movement }
-  | { type: 'recruit'; district: District }
-  | { type: 'buyCarrier'; district: District }
+  | { type: 'recruit'; district: District; supplies: number }
+  | { type: 'equipCrew'; districtId: Id; crewId: Id; kit: CrewKit; credits: number }
+  | { type: 'buyCarrier'; district: District; kind: PurchasableCarrierKind; credits: number }
+  | { type: 'planReserve'; reserve: ReservePlan }
+  | { type: 'cancelReserve'; reserve: ReservePlan }
   | { type: 'place'; order: Extract<Order, { type: 'market.place' }> }
   | { type: 'cancel'; orderId: Id }
   | { type: 'post'; order: Extract<Order, { type: 'contract.post' }> }
   | { type: 'take'; contractId: Id }
   | { type: 'withdraw'; contractId: Id };
 
-type Resolved = { plan: Plan } | { error: OrderError };
+type Resolved<T = Plan> = { plan: T } | { error: OrderError };
 
-const fail = (error: OrderError): Resolved => ({ error });
+const fail = (error: OrderError): { error: OrderError } => ({ error });
 
 function nodeOf(unit: { loc: Crew['loc'] }): Id | null {
   return 'at' in unit.loc ? unit.loc.at : null;
@@ -91,11 +125,30 @@ interface TravelRequest {
   clearAmbushId?: Id;
   /** Hauls only: deliver to this contract. */
   contractId?: Id;
+  /** Hauls only: validate a combined take and exact-load departure. */
+  acceptContract?: true;
+  /** Hauls only: prepay an empty return from hub to origin. */
+  returnHome?: true;
+  /** Hauls only: one limit sale of a chosen cargo good at the hub. */
+  sellOnArrival?: SellOnArrival;
+  /** Hauls only: avoid active enemy ambush streets in the dispatching player's current sight. */
+  avoidAmbushes?: true;
+  /** Hauls to an owned warehouse only. This good cannot also be carried in the load. */
+  makeRoom?: Good;
+  /** Empty first leg to the hub. The haul home uses the same sealed streets. */
+  hubCollection?: HubCollection;
+  botSupplyTrip?: true;
+  /** Settle only: where to continue if the first-arrival race is lost. */
+  fallbackTarget?: Id;
   /** Street jobs: the errand (its route and duration replace the walk). */
   job?: JobOffer;
 }
 
-function resolveTravel(state: GameState, req: TravelRequest): Resolved {
+function resolveTravel(
+  state: GameState,
+  req: TravelRequest,
+  requireFuel = true,
+): Resolved<TravelPlan> {
   const crews: Crew[] = [];
   const seen = new Set<Id>();
   for (const id of req.crewIds) {
@@ -179,6 +232,22 @@ function resolveTravel(state: GameState, req: TravelRequest): Resolved {
   }
   const target = state.districts[to];
   if (!target) return fail('unknown_district');
+  if (req.hubCollection) {
+    const home = state.districts[from];
+    const { good, qty, makeRoom } = req.hubCollection;
+    if (target.kind !== 'hub' || !home || home.kind === 'hub' || home.owner !== req.actorId) {
+      return fail('hub_collection_unavailable');
+    }
+    if (state.sieges[from]) return fail('district_besieged');
+    if (!GOODS.includes(good) || !Number.isSafeInteger(qty) || qty < 1) return fail('bad_quantity');
+    if (qty > spec.cargo) return fail('over_capacity');
+    if (makeRoom !== undefined && (!GOODS.includes(makeRoom) || makeRoom === good)) {
+      return fail('delivery_space_unavailable');
+    }
+    if ((state.players[req.actorId]?.stash[to]?.[good] ?? 0) < toAtoms(qty)) {
+      return fail('insufficient_goods');
+    }
+  }
   if (req.kind !== 'raid' && req.kind !== 'clear' && to === from) return fail('invalid_target');
   if (req.kind === 'raid' || req.kind === 'clear') {
     // Any street will do; the checks above are all a raid or a clear needs.
@@ -206,6 +275,8 @@ function resolveTravel(state: GameState, req: TravelRequest): Resolved {
   }
 
   const cargo: Goods = { parts: 0, power: 0, data: 0, supplies: 0 };
+  let settlementFallback: SettlementFallback | undefined;
+  let openContractToTake: Contract | undefined;
   if (req.kind === 'settle') {
     const origin = state.districts[from];
     if (!origin || origin.kind === 'hub' || origin.owner !== req.actorId) {
@@ -213,8 +284,22 @@ function resolveTravel(state: GameState, req: TravelRequest): Resolved {
     }
     cargo.supplies = toAtoms(balance.settle.supplies);
     if (origin.warehouse.supplies < cargo.supplies) return fail('insufficient_goods');
+    const alternate = req.fallbackTarget;
+    if (alternate !== undefined) {
+      if (alternate === to || !isAvailableFrontier(state.districts[alternate])) {
+        return fail('invalid_fallback');
+      }
+      const leg = shortestRoute(state.graph, to, alternate);
+      if (!leg) return fail('invalid_fallback');
+      settlementFallback = { target: alternate, ...leg };
+    }
   }
   if (req.kind === 'haul') {
+    if (req.acceptContract) {
+      openContractToTake =
+        req.contractId === undefined ? undefined : state.contracts[req.contractId];
+      if (!openContractToTake) return fail('unknown_contract');
+    }
     let total = 0;
     for (const [good, qty] of Object.entries(req.cargo ?? {})) {
       if (!(GOODS as readonly string[]).includes(good)) return fail('bad_quantity');
@@ -224,27 +309,80 @@ function resolveTravel(state: GameState, req: TravelRequest): Resolved {
       total += qty;
     }
     if (total === 0) return fail('empty_cargo');
+    if (
+      req.makeRoom !== undefined &&
+      (target.kind === 'hub' ||
+        target.owner !== req.actorId ||
+        req.contractId !== undefined ||
+        !GOODS.includes(req.makeRoom) ||
+        cargo[req.makeRoom] > 0)
+    ) {
+      return fail('delivery_space_unavailable');
+    }
+    const origin = state.districts[from];
+    const ownedWarehouseToHub =
+      origin?.owner === req.actorId && origin.kind !== 'hub' && target.kind === 'hub';
+    if (req.sellOnArrival) {
+      const { good, minPrice } = req.sellOnArrival;
+      if (
+        !ownedWarehouseToHub ||
+        req.contractId !== undefined ||
+        !(GOODS as readonly string[]).includes(good) ||
+        cargo[good] <= 0
+      ) {
+        return fail('auto_sale_unavailable');
+      }
+      if (!Number.isInteger(minPrice) || minPrice < 1 || minPrice > balance.market.maxPrice) {
+        return fail('bad_price');
+      }
+    }
     if (req.contractId !== undefined) {
-      const error = validateContractHaul(state, req.actorId, req.contractId, to, req.cargo ?? {});
-      if (error) return fail(error);
+      if (openContractToTake) {
+        const c = openContractToTake;
+        const error = validateTake(state, req.actorId, req.contractId);
+        if (error) return fail(error);
+        if (to !== c.hub) return fail('invalid_target');
+        if (total !== c.qty || cargo[c.good] !== toAtoms(c.qty)) return fail('wrong_cargo');
+      } else {
+        const error = validateContractHaul(state, req.actorId, req.contractId, to, req.cargo ?? {});
+        if (error) return fail(error);
+      }
     }
     if (total > spec.cargo) return fail('over_capacity');
     const source = sourceStore(state, req.actorId, from);
     if (!source) return fail('invalid_target');
     for (const g of GOODS) if (source[g] < cargo[g]) return fail('insufficient_goods');
+    if (req.returnHome && !ownedWarehouseToHub) return fail('return_home_unavailable');
   }
 
-  const route = jobRun?.route ?? shortestRoute(state.graph, from, to);
+  let route = jobRun?.route ?? shortestRoute(state.graph, from, to);
   if (!route) return fail('no_route');
+  if (req.avoidAmbushes) {
+    const blocked = seenEnemyAmbushEdges(state, req.actorId);
+    if (blocked.length > 0) {
+      route = shortestRouteAvoiding(state.graph, from, to, blocked);
+      if (!route) return fail('no_clear_route');
+    }
+  }
   // Fuel: a carrier needs power in the start store for the whole trip, on top of any power cargo.
   // Errands and a carrier parked away from any store of its owner's burn nothing.
-  const fuel = req.kind === 'job' ? 0 : fuelFor(kind, route.lengthM);
-  if (fuel > 0) {
+  const primaryFuel =
+    req.returnHome || req.hubCollection
+      ? haulFuelFor(kind, route.lengthM, true)
+      : req.kind === 'job'
+        ? 0
+        : fuelFor(kind, route.lengthM);
+  const fuel = primaryFuel + (settlementFallback ? fuelFor(kind, settlementFallback.lengthM) : 0);
+  if (requireFuel && fuel > 0) {
     const store = sourceStore(state, req.actorId, from);
     if (store && store.power - cargo.power + otherPower(state, req.actorId, from) < fuel) {
       return fail('no_fuel');
     }
   }
+  const durationMs =
+    jobRun?.durationMs ?? travelMs(route.lengthM, kind, carrier ? wearOf(carrier) : 0);
+  if (openContractToTake && durationMs >= contractWindowMs(openContractToTake))
+    return fail('contract_too_late');
   return {
     plan: {
       type: 'travel',
@@ -255,11 +393,18 @@ function resolveTravel(state: GameState, req: TravelRequest): Resolved {
       cargo,
       fuel,
       route,
-      durationMs:
-        jobRun?.durationMs ?? travelMs(route.lengthM, kind, carrier ? wearOf(carrier) : 0),
+      durationMs,
       ...(raid ? { raid } : {}),
       ...(clear ? { clear } : {}),
       ...(req.contractId !== undefined ? { contractId: req.contractId } : {}),
+      ...(openContractToTake ? { acceptContractId: openContractToTake.id } : {}),
+      ...(req.returnHome ? { returnHome: true } : {}),
+      ...(req.sellOnArrival ? { sellOnArrival: req.sellOnArrival } : {}),
+      ...(req.avoidAmbushes ? { avoidAmbushes: true } : {}),
+      ...(req.makeRoom !== undefined ? { makeRoom: req.makeRoom } : {}),
+      ...(req.hubCollection ? { hubCollection: { ...req.hubCollection } } : {}),
+      ...(req.botSupplyTrip ? { botSupplyTrip: true } : {}),
+      ...(settlementFallback ? { settlementFallback } : {}),
       ...(req.job ? { job: req.job } : {}),
     },
   };
@@ -286,7 +431,8 @@ function sourceStore(state: GameState, owner: Id, nodeId: Id): Goods | null {
 
 function resolve(state: GameState, input: Input): Resolved {
   const { actorId, order } = input;
-  if (!state.players[actorId]) return fail('unknown_actor');
+  const player = state.players[actorId];
+  if (!player) return fail('unknown_actor');
   switch (order.type) {
     case 'move':
       return resolveTravel(state, {
@@ -305,6 +451,26 @@ function resolve(state: GameState, input: Input): Resolved {
         to: order.to,
         cargo: order.cargo,
         ...(order.contractId !== undefined ? { contractId: order.contractId } : {}),
+        ...(order.acceptContract ? { acceptContract: true } : {}),
+        ...(order.returnHome ? { returnHome: true } : {}),
+        ...(order.sellOnArrival ? { sellOnArrival: order.sellOnArrival } : {}),
+        ...(order.avoidAmbushes ? { avoidAmbushes: true } : {}),
+        ...(order.makeRoom !== undefined ? { makeRoom: order.makeRoom } : {}),
+        ...(order.botSupplyTrip ? { botSupplyTrip: true } : {}),
+      });
+    case 'haul.fetch':
+      return resolveTravel(state, {
+        kind: 'move',
+        actorId,
+        carrierId: order.carrierId,
+        crewIds: [order.crewId],
+        to: order.hub,
+        hubCollection: {
+          good: order.good,
+          qty: order.qty,
+          ...(order.makeRoom ? { makeRoom: order.makeRoom } : {}),
+        },
+        ...(order.avoidAmbushes ? { avoidAmbushes: true } : {}),
       });
     case 'settle':
       return resolveTravel(state, {
@@ -313,6 +479,7 @@ function resolve(state: GameState, input: Input): Resolved {
         carrierId: order.carrierId,
         crewIds: order.crewIds,
         to: order.target,
+        ...(order.fallbackTarget !== undefined ? { fallbackTarget: order.fallbackTarget } : {}),
       });
     case 'scout':
       return resolveTravel(state, {
@@ -338,6 +505,36 @@ function resolve(state: GameState, input: Input): Resolved {
         crewIds: order.crewIds,
         to: order.to,
       });
+    case 'reserve.plan': {
+      // Same units, destination and route as reinforce, but planning neither holds nor needs fuel.
+      const planned = resolveTravel(
+        state,
+        {
+          kind: 'reinforce',
+          actorId,
+          carrierId: order.carrierId,
+          crewIds: [order.crewId],
+          to: order.target,
+        },
+        false,
+      );
+      if ('error' in planned) return planned;
+      const from = planned.plan.route.route[0] as Id;
+      const origin = state.districts[from];
+      if (!origin || origin.owner !== actorId || origin.kind === 'hub')
+        return fail('invalid_target');
+      if (state.sieges[from] || state.sieges[order.target]) return fail('district_besieged');
+      return {
+        plan: {
+          type: 'planReserve',
+          reserve: { from, target: order.target, crewId: order.crewId, carrierId: order.carrierId },
+        },
+      };
+    }
+    case 'reserve.cancel':
+      return player.reserve
+        ? { plan: { type: 'cancelReserve', reserve: player.reserve } }
+        : fail('no_reserve');
     case 'raid':
       return resolveTravel(state, {
         kind: 'raid',
@@ -406,6 +603,7 @@ function resolve(state: GameState, input: Input): Resolved {
       const movement = state.movements[order.movementId];
       if (!movement) return fail('unknown_movement');
       if (movement.owner !== actorId) return fail('not_owner');
+      if (movement.fallbackLeg) return fail('fallback_committed');
       if (movement.job) return fail('invalid_target');
       if (movement.recalledAtMs !== undefined || movement.kind === 'return') {
         return fail('already_recalled');
@@ -438,15 +636,87 @@ function resolve(state: GameState, input: Input): Resolved {
       const district = state.districts[order.districtId];
       if (!district) return fail('unknown_district');
       if (district.kind === 'hub' || district.owner !== actorId) return fail('not_owner');
-      const owned = Object.values(state.carriers).filter(
-        (c) => c.owner === actorId && c.kind === 'runner',
-      ).length;
-      if (owned >= balance.runner.maxOwned) return fail('too_many_carriers');
-      const player = state.players[actorId];
-      if (!player || player.credits < toAtoms(runnerPrice(district))) {
-        return fail('insufficient_credits');
+      const { kind } = order;
+      if (
+        kind !== 'runner' &&
+        buildingLevel(district, 'garage') < balance.carrierShop[kind].garageLevel
+      ) {
+        return fail('garage_required');
       }
-      return { plan: { type: 'buyCarrier', district } };
+      const maxOwned =
+        kind === 'runner' ? balance.runner.maxOwned : balance.carrierShop[kind].maxOwned;
+      const owned = Object.values(state.carriers).filter(
+        (c) => c.owner === actorId && c.kind === kind,
+      ).length;
+      if (owned >= maxOwned) return fail('too_many_carriers');
+      const player = state.players[actorId];
+      const credits = carrierPrice(kind, district);
+      if (!player || player.credits < toAtoms(credits)) return fail('insufficient_credits');
+      return { plan: { type: 'buyCarrier', district, kind, credits } };
+    }
+    case 'carrier.recover': {
+      const crew = state.crews[order.crewId];
+      if (!crew) return fail('unknown_crew');
+      const target = state.carriers[order.carrierId];
+      if (!target) return fail('unknown_carrier');
+      if (crew.owner !== actorId || target.owner !== actorId) return fail('not_owner');
+      const from = nodeOf(crew);
+      if (from === null) return fail('crew_busy');
+      if (crew.readyAtMs > state.nowMs) return fail('crew_not_ready');
+      const to = nodeOf(target);
+      if (to === null) return fail('carrier_busy');
+      if (balance.carriers[target.kind].locked) return fail('carrier_locked');
+      const origin = state.districts[from];
+      if (!origin || origin.kind === 'hub' || origin.owner !== actorId || from === to) {
+        return fail('invalid_target');
+      }
+      if (state.sieges[from]) return fail('district_besieged');
+      if (
+        Object.values(state.movements).some(
+          (m) =>
+            m.owner === actorId &&
+            m.recoveryCarrierId === target.id &&
+            !m.recoveryReturn &&
+            m.recalledAtMs === undefined,
+        )
+      )
+        return fail('recovery_pending');
+      const route = shortestRoute(state.graph, from, to);
+      if (!route) return fail('no_route');
+      const fuel = fuelFor(target.kind, route.lengthM);
+      if (origin.warehouse.power + otherPower(state, actorId, from) < fuel) return fail('no_fuel');
+      return {
+        plan: {
+          type: 'travel',
+          owner: actorId,
+          kind: 'move',
+          carrier: null,
+          crews: [crew],
+          cargo: emptyGoods(),
+          fuel,
+          route,
+          durationMs: travelMs(route.lengthM, 'foot'),
+          recoveryCarrierId: target.id,
+        },
+      };
+    }
+    case 'crew.equip': {
+      const { crewId, districtId, pattern, tier } = order;
+      const kit = { pattern, tier };
+      const quote = quoteCrewKit(
+        {
+          playerId: actorId,
+          credits: player.credits,
+          nowMs: state.nowMs,
+          crew: state.crews[crewId],
+          district: state.districts[districtId],
+          besieged: state.sieges[districtId] !== undefined,
+        },
+        kit,
+      );
+      return quote.ok
+        ? { plan: { type: 'equipCrew', districtId, crewId, kit, credits: quote.credits } }
+        : fail(quote.error);
     }
     case 'recruit': {
       const district = state.districts[order.districtId];
@@ -456,10 +726,11 @@ function resolve(state: GameState, input: Input): Resolved {
       if (!player || player.credits < toAtoms(balance.recruit.credits)) {
         return fail('insufficient_credits');
       }
-      if (district.warehouse.supplies < toAtoms(balance.recruit.supplies)) {
+      const supplies = toAtoms(recruitSuppliesAt(district));
+      if (district.warehouse.supplies < supplies) {
         return fail('insufficient_goods');
       }
-      return { plan: { type: 'recruit', district } };
+      return { plan: { type: 'recruit', district, supplies } };
     }
   }
 }
@@ -468,6 +739,88 @@ function resolve(state: GameState, input: Input): Resolved {
 export function validateOrder(state: GameState, input: Input): Validation {
   const r = resolve(state, input);
   return 'error' in r ? { ok: false, error: r.error } : { ok: true };
+}
+
+/** Shared by immediate player departures and an activated standby reinforce. */
+function depart(ctx: Ctx, plan: TravelPlan): Movement {
+  const { state } = ctx;
+  const origin = plan.route.route[0] as Id;
+  const loads = plan.kind === 'haul' || plan.kind === 'settle';
+  const source = loads || plan.fuel > 0 ? storeAt(ctx, plan.owner, origin) : null;
+  const sourceValue = source ? valueStoreAt(ctx, plan.owner, origin) : null;
+  const carried =
+    source && sourceValue && loads ? take(source, sourceValue, plan.cargo) : undefined;
+  // Burn the fuel; what it cost joins the cargo's cost basis (see `burnFuel`).
+  let burned: number | null = null;
+  if (source && sourceValue && plan.fuel > 0) {
+    // The start store pays first; whatever it lacks comes from the owner's other warehouses
+    // (a carrier tops up from the depots, lowest id first).
+    const own = Math.min(source.power, plan.fuel);
+    burned = burnFuel(source, sourceValue, own);
+    let left = plan.fuel - own;
+    for (const d of Object.values(state.districts).sort((x, y) => (x.id < y.id ? -1 : 1))) {
+      if (left <= 0) break;
+      if (d.id === origin || d.kind === 'hub' || d.owner !== plan.owner) continue;
+      const part = Math.min(d.warehouse.power, left);
+      if (part <= 0) continue;
+      burned += burnFuel(d.warehouse, d.warehouseValue, part);
+      left -= part;
+      afterWarehouseChange(ctx, d);
+    }
+  }
+  if (carried && burned) addFuelCost(carried, plan.cargo, burned);
+  const movement = startMovement(ctx, {
+    ...plan,
+    ...(carried ? { value: carried } : {}),
+    ...(plan.hubCollection && burned ? { collectionFuelValue: burned } : {}),
+    ...(burned ||
+    ((plan.returnHome || plan.hubCollection || plan.settlementFallback || plan.recoveryCarrierId) &&
+      plan.fuel > 0)
+      ? { fuel: plan.fuel }
+      : {}),
+  });
+  if (plan.job) jobTaken(ctx, plan.owner, plan.job);
+  const from = state.districts[plan.route.route[0] as Id];
+  if (source && from && from.kind !== 'hub') afterWarehouseChange(ctx, from);
+  return movement;
+}
+
+/** Consume once on creation of an actual enemy siege, never on a refresh or a later round. */
+export function triggerReserve(ctx: Ctx, owner: Id, target: Id): void {
+  const { state } = ctx;
+  const player = state.players[owner];
+  const standby = player?.reserve;
+  if (!player || !standby || standby.target !== target || state.districts[target]?.owner !== owner)
+    return;
+  Reflect.deleteProperty(player, 'reserve');
+
+  const origin = state.districts[standby.from];
+  const crew = state.crews[standby.crewId];
+  const actualFrom = crew ? nodeOf(crew) : null;
+  const attempt =
+    !origin || origin.kind === 'hub' || origin.owner !== owner
+      ? fail('not_owner')
+      : state.sieges[standby.from]
+        ? fail('district_besieged')
+        : actualFrom !== null && actualFrom !== standby.from
+          ? fail('not_colocated')
+          : resolveTravel(state, {
+              kind: 'reinforce',
+              actorId: owner,
+              carrierId: standby.carrierId,
+              crewIds: [standby.crewId],
+              to: target,
+            });
+  if ('error' in attempt) {
+    emit(ctx, 'reserve.missed', [owner], [target], { ...standby, reason: attempt.error });
+    return;
+  }
+  const m = depart(ctx, attempt.plan);
+  emit(ctx, 'reserve.sent', [owner], [target], {
+    ...standby,
+    movementId: m.id,
+    arriveMs: m.arriveMs,
+  });
 }
 
 /**
@@ -483,40 +836,21 @@ export function applyOrder(ctx: Ctx, input: Input): Validation {
   }
   const plan = r.plan;
   switch (plan.type) {
-    case 'travel': {
-      const origin = plan.route.route[0] as Id;
-      const loads = plan.kind === 'haul' || plan.kind === 'settle';
-      const source = loads || plan.fuel > 0 ? storeAt(ctx, plan.owner, origin) : null;
-      const sourceValue = source ? valueStoreAt(ctx, plan.owner, origin) : null;
-      const carried =
-        source && sourceValue && loads ? take(source, sourceValue, plan.cargo) : undefined;
-      // Burn the fuel; what it cost joins the cargo's cost basis (see `burnFuel`).
-      let burned: number | null = null;
-      if (source && sourceValue && plan.fuel > 0) {
-        // The start store pays first; whatever it lacks comes from the owner's other warehouses
-        // (a carrier tops up from the depots, lowest id first).
-        const own = Math.min(source.power, plan.fuel);
-        burned = burnFuel(source, sourceValue, own);
-        let left = plan.fuel - own;
-        for (const d of Object.values(state.districts).sort((x, y) => (x.id < y.id ? -1 : 1))) {
-          if (left <= 0) break;
-          if (d.id === origin || d.kind === 'hub' || d.owner !== plan.owner) continue;
-          const part = Math.min(d.warehouse.power, left);
-          if (part <= 0) continue;
-          burned += burnFuel(d.warehouse, d.warehouseValue, part);
-          left -= part;
-          afterWarehouseChange(ctx, d);
-        }
-      }
-      if (carried && burned) addFuelCost(carried, plan.cargo, burned);
-      startMovement(ctx, {
-        ...plan,
-        ...(carried ? { value: carried } : {}),
-        ...(burned ? { fuel: plan.fuel } : {}),
-      });
-      if (plan.job) jobTaken(ctx, plan.owner, plan.job);
-      const from = state.districts[plan.route.route[0] as Id];
-      if (source && from && from.kind !== 'hub') afterWarehouseChange(ctx, from);
+    case 'travel':
+      if (plan.acceptContractId !== undefined) takeContract(ctx, plan.owner, plan.acceptContractId);
+      depart(ctx, plan);
+      break;
+    case 'planReserve': {
+      const player = state.players[input.actorId];
+      if (!player) break;
+      player.reserve = plan.reserve;
+      emit(ctx, 'reserve.planned', [input.actorId], [plan.reserve.target], { ...plan.reserve });
+      break;
+    }
+    case 'cancelReserve': {
+      const player = state.players[input.actorId];
+      if (player) Reflect.deleteProperty(player, 'reserve');
+      emit(ctx, 'reserve.cancelled', [input.actorId], [plan.reserve.target], { ...plan.reserve });
       break;
     }
     case 'build':
@@ -549,33 +883,42 @@ export function applyOrder(ctx: Ctx, input: Input): Validation {
       cancelContract(ctx, plan.contractId);
       break;
     case 'buyCarrier': {
-      const { district } = plan;
+      const { district, kind, credits } = plan;
       const player = state.players[input.actorId] as { credits: number };
-      player.credits -= toAtoms(runnerPrice(district));
+      player.credits -= toAtoms(credits);
       state.counters.carrier += 1;
       const carrier: Carrier = {
         id: `v${state.counters.carrier}`,
         owner: input.actorId,
-        kind: 'runner',
+        kind,
         loc: { at: district.id },
       };
       state.carriers[carrier.id] = carrier;
       emit(ctx, 'carrier.bought', [input.actorId], [district.id], {
         carrierId: carrier.id,
-        kind: 'runner',
-        credits: runnerPrice(district),
+        kind,
+        credits,
       });
       break;
     }
+    case 'equipCrew': {
+      const { districtId, crewId, kit, credits } = plan;
+      const player = state.players[input.actorId] as { credits: number };
+      const crew = state.crews[crewId] as Crew;
+      player.credits -= toAtoms(credits);
+      crew.kit = kit;
+      emit(ctx, 'crew.equipped', [input.actorId], [districtId], { crewId, ...kit, credits });
+      break;
+    }
     case 'recruit': {
-      const { district } = plan;
+      const { district, supplies } = plan;
       const player = state.players[input.actorId] as { credits: number };
       player.credits -= toAtoms(balance.recruit.credits);
       take(district.warehouse, district.warehouseValue, {
         parts: 0,
         power: 0,
         data: 0,
-        supplies: toAtoms(balance.recruit.supplies),
+        supplies,
       });
       state.counters.crew += 1;
       const catchUp = state.season.belowMedian.includes(input.actorId);

@@ -1,5 +1,5 @@
 import { ATOMS_PER_UNIT, MS_PER_HOUR, balance, toUnits } from './balance.js';
-import { put, refCentsNear, share, valueAtNode } from './cost.js';
+import { put, refCentsNear, share, take, valueAtNode } from './cost.js';
 import { emit, schedule, unschedule, type Ctx } from './ctx.js';
 import {
   GOODS,
@@ -39,8 +39,17 @@ export function totalGoods(g: Goods): number {
   return sum;
 }
 
-export function buildingLevel(d: District, type: BuildingType): number {
+export function buildingLevel(d: Pick<District, 'buildings'>, type: BuildingType): number {
   return d.buildings.find((b) => b.type === type)?.level ?? 0;
+}
+
+/** Whole local supplies per recruit, reduced only by completed Crew Quarters levels. */
+export function recruitSuppliesAt(d: Pick<District, 'buildings'>): number {
+  return Math.max(
+    0,
+    balance.recruit.supplies -
+      buildingLevel(d, 'quarters') * balance.recruit.quartersDiscountPerLevel,
+  );
 }
 
 /** Warehouse capacity in atoms: 120 units plus 120 per Depot level. */
@@ -152,6 +161,27 @@ export function valueStoreAt(ctx: Ctx, owner: Id, nodeId: Id): Goods | null {
     return player ? (player.stashValue[nodeId] ??= emptyGoods()) : null;
   }
   return d.owner === owner ? d.warehouseValue : null;
+}
+
+/** Clear only the shortfall for a real incoming haul. Its destination and good are sealed by the order. */
+export function makeRoomForDelivery(
+  ctx: Ctx,
+  owner: Id,
+  node: Id,
+  good: Good,
+  cargo: Goods,
+): number {
+  const district = ctx.state.districts[node];
+  if (!district || district.owner !== owner || district.kind === 'hub' || cargo[good] > 0) return 0;
+  const incoming = totalGoods(cargo);
+  const free = Math.max(0, warehouseCapacity(district) - totalGoods(district.warehouse));
+  const amount = Math.min(district.warehouse[good], Math.max(0, incoming - free));
+  if (amount > 0) {
+    const discarded = emptyGoods();
+    discarded[good] = amount;
+    take(district.warehouse, district.warehouseValue, discarded);
+  }
+  return amount;
 }
 
 /**

@@ -1,15 +1,23 @@
 import { MS_PER_HOUR, balance, toAtoms, toUnits } from './balance.js';
 import { buildCost } from './construction.js';
 import { estimateClear, pickClearCrews, visibleAmbush } from './clear.js';
-import { sightOf, strengthRange, towerReach } from './fog.js';
-import { buildingLevel, totalGoods, warehouseCapacity } from './production.js';
+import { sightOf, strengthRange, towerReach, type SeenAmbushView } from './fog.js';
+import {
+  buildingLevel,
+  mainGood,
+  productionPerHour,
+  recruitSuppliesAt,
+  totalGoods,
+  warehouseCapacity,
+} from './production.js';
 import { civicAsk, civicBid } from './market.js';
 import { depositFor, referenceValue } from './contracts.js';
-import { shortestRoute, travelMs } from './routing.js';
+import { shortestRoute, shortestRouteAvoiding, travelMs } from './routing.js';
 import { validateOrder } from './orders.js';
-import { fuelUnitsFor } from './fuel.js';
+import { fuelFor, fuelUnitsFor } from './fuel.js';
 import { isPlayerProtected } from './raid.js';
 import { isProtected } from './siege.js';
+import { carrierPrice, wearOf } from './wear.js';
 import {
   GOODS,
   type BuildingType,
@@ -44,7 +52,7 @@ const idleCrews = (s: GameState, at: Id, me: Id): Crew[] =>
     .map((id) => s.crews[id])
     .filter((c): c is Crew => !!c && c.owner === me && c.readyAtMs <= s.nowMs);
 
-function carrierAt(s: GameState, at: Id, me: Id, kind: 'van' | 'runner'): Id | null {
+function carrierAt(s: GameState, at: Id, me: Id, kind: 'van' | 'runner' | 'mule'): Id | null {
   const found = Object.values(s.carriers)
     .filter((c) => c.owner === me && c.kind === kind && 'at' in c.loc && c.loc.at === at)
     .sort((a, b) => (a.id < b.id ? -1 : 1))[0];
@@ -95,7 +103,7 @@ function avoidAmbushes(s: GameState, me: Id, orders: Order[]): Order[] {
   }
   if (hot.size === 0) return orders;
   return orders.filter((o) => {
-    if (o.type !== 'haul' || !o.carrierId) return true;
+    if (o.type !== 'haul' || !o.carrierId || o.avoidAmbushes) return true;
     const loc = s.carriers[o.carrierId]?.loc;
     const route = loc && 'at' in loc ? shortestRoute(s.graph, loc.at, o.to) : null;
     if (!route) return true;
@@ -181,7 +189,7 @@ function economy(
     home &&
     crews < maxCrews &&
     budget.credits >= recruitCredits &&
-    spend(budget, home.id, { supplies: toAtoms(balance.recruit.supplies) })
+    spend(budget, home.id, { supplies: toAtoms(recruitSuppliesAt(home)) })
   ) {
     budget.credits -= recruitCredits;
     orders.push({ type: 'recruit', districtId: home.id });
@@ -274,6 +282,9 @@ const ESCORT_FROM_UNITS = 30;
 /** Credits a bot keeps in hand after buying a Runner. */
 const MERCHANT_RUNNER_SPARE = 500;
 const TURTLE_RUNNER_SPARE = 700;
+const LANTERN_RUNNER_SPARE = 250;
+const GILT_OPERATING_RESERVE = 600;
+const SPECIAL_BUILD_CASH_RESERVE = 200;
 
 /** A weaker rival's district is picked over a neutral plot unless it is this much farther. */
 const WEAK_RIVAL_DISCOUNT = 0.5;
@@ -293,13 +304,29 @@ const AMBUSH_MIN_STRENGTH = 16;
  * within about a day (sim-spec, "Bots and protection").
  */
 const PROBE_WINDOW_HOURS = 24;
+/** Leave one normal check-in for walked crews to arrive, then return to expansion. */
+const KESTREL_AMBUSH_SETUP_HOURS = 8;
+const KESTREL_AMBUSH_WINDOW_HOURS = 15;
+
+export type RaiderProfile = 'territorial' | 'opportunist';
+
+interface RaiderTactics {
+  readonly profile: RaiderProfile;
+  /** Publicly visible crew counts. No rival garrison details or hidden sightings. */
+  readonly visibleDefenders: ReadonlyMap<Id, number>;
+}
 
 /**
  * A street edge on a rival's way to its nearest hub (the last street into the hub, where hauls
  * from that district are most likely to pass). Bots guess; they do not watch convoys. That is
  * intentional: bots stay fog-honest and never read enemy convoys they could not see.
  */
-export function ambushOrders(s: GameState, me: Id): Order[] {
+export function ambushOrders(
+  s: GameState,
+  me: Id,
+  profile?: RaiderProfile,
+  mayRegroup = false,
+): Order[] {
   if (Math.floor(s.nowMs / MS_PER_HOUR) % AMBUSH_EVERY_HOURS !== 0) return [];
   // Protected players may not set ambushes (validateOrder refuses them).
   if (isPlayerProtected(s, me)) return [];
@@ -314,16 +341,19 @@ export function ambushOrders(s: GameState, me: Id): Order[] {
   // seen at once, so the raider looks elsewhere.
   const sight = sightOf(s, me);
   const shadow = towerReach(s, (d) => d.owner !== me && sight.has(d.id));
-  for (const base of mine(s, me)) {
+  const holdings = mine(s, me);
+  if (profile === 'opportunist' && holdings.length < 2) return [];
+  const territory = new Set(holdings.map((d) => d.id));
+  for (const base of holdings) {
     const crews = idleCrews(s, base.id, me).sort(
       (x, y) => y.strength - x.strength || (x.id < y.id ? -1 : 1),
     );
     const van = vanAt(s, base.id, me);
-    if (crews.length < 2 || !van) continue;
+    if (!van || (crews.length < 2 && !mayRegroup)) continue;
     const full =
       crews.length >= 2 &&
       (crews[0] as Crew).strength + (crews[1] as Crew).strength >= AMBUSH_MIN_STRENGTH;
-    if (!full) continue;
+    if (!full && !mayRegroup) continue;
     const edges: { a: Id; b: Id; len: number; hot: boolean; short: boolean; fresh: boolean }[] = [];
     for (const d of Object.values(s.districts)) {
       if (d.kind === 'hub' || d.owner === me || d.owner === 'neutral') continue;
@@ -354,16 +384,26 @@ export function ambushOrders(s: GameState, me: Id): Order[] {
       });
     }
     const edge = edges
-      .filter((e) => Number.isFinite(e.len) && !shadow.has(e.a) && !shadow.has(e.b))
+      .filter((e) => {
+        if (!Number.isFinite(e.len) || shadow.has(e.a) || shadow.has(e.b)) return false;
+        if (profile === 'territorial') return territory.has(e.a) || territory.has(e.b);
+        if (profile === 'opportunist') return e.hot || e.short;
+        return true;
+      })
       .sort(
         (x, y) =>
-          Number(y.fresh) - Number(x.fresh) ||
+          (profile === undefined ? Number(y.fresh) - Number(x.fresh) : 0) ||
           Number(y.hot) - Number(x.hot) ||
           Number(y.short) - Number(x.short) ||
           x.len - y.len ||
           (x.a < y.a ? -1 : 1),
       )[0];
     if (!edge) continue;
+    if (!full) {
+      const regroup = regroupForAmbush(s, me, base, holdings, crews);
+      if (regroup.length) return regroup;
+      continue;
+    }
     return [
       {
         type: 'raid',
@@ -378,6 +418,40 @@ export function ambushOrders(s: GameState, me: Id): Order[] {
   return [];
 }
 
+/** Bring ready crews to the parked raid van after a siege has split the squad between districts. */
+function regroupForAmbush(
+  s: GameState,
+  me: Id,
+  base: District,
+  holdings: readonly District[],
+  ready: readonly Crew[],
+): Order[] {
+  if (
+    Object.values(s.movements).some((m) => m.owner === me && m.kind === 'move' && m.to === base.id)
+  ) {
+    return [];
+  }
+  const strongEnough = Math.ceil(AMBUSH_MIN_STRENGTH / 2);
+  const missing = 2 - ready.filter((crew) => crew.strength >= strongEnough).length;
+  const nearby = holdings
+    .filter((district) => district.id !== base.id)
+    .map((district) => ({ district, distance: length(s, district.id, base.id) }))
+    .filter(({ distance }) => Number.isFinite(distance))
+    .sort((a, b) => a.distance - b.distance || (a.district.id < b.district.id ? -1 : 1));
+  const reinforcements = nearby
+    .flatMap(({ district }) => idleCrews(s, district.id, me))
+    .filter((crew) => crew.strength >= strongEnough)
+    .slice(0, missing);
+  if (reinforcements.length < missing) return [];
+  const orders: Order[] = reinforcements.map((crew) => ({
+    type: 'move',
+    carrierId: null,
+    crewIds: [crew.id],
+    to: base.id,
+  }));
+  return orders.every((order) => validateOrder(s, { actorId: me, order }).ok) ? orders : [];
+}
+
 /**
  * A raider fixes its crews faster (Garage) and sees ambushes coming (Watchtower) at home; the
  * outer districts only get a Workshop. It shops only with credits to spare.
@@ -385,11 +459,83 @@ export function ambushOrders(s: GameState, me: Id): Order[] {
 const RAIDER_BUILDINGS = (_d: District, index: number): BuildingType[] =>
   index === 0 ? ['watchtower', 'garage', 'workshop'] : ['workshop'];
 
-/** Sends its crews at the nearest district it does not own (neutral plots first on ties). */
-export const raider: Bot = (s, me) => {
+const TERRITORIAL_BUILDINGS = (_d: District, index: number): BuildingType[] =>
+  index === 0 ? ['watchtower', 'walls', 'garage', 'workshop'] : ['walls', 'workshop'];
+
+function border(s: GameState, me: Id, target: Id): { friendly: number; hostile: number } {
+  let friendly = 0;
+  let hostile = 0;
+  for (const { a, b } of s.graph.edges) {
+    const next = a === target ? b : b === target ? a : null;
+    const d = next === null ? undefined : s.districts[next];
+    if (!d || d.kind === 'hub') continue;
+    if (d.owner === me) friendly++;
+    else if (d.owner !== 'neutral') hostile++;
+  }
+  return { friendly, hostile };
+}
+
+interface SiegeTarget {
+  d: District;
+  len: number;
+  from: Id;
+  strength: number;
+  order: Extract<Order, { type: 'siege' }>;
+}
+
+/** Extra travel and siege time Wolves will spend to take a more defensible connection. */
+const WOLF_FRONTIER_ALLOWANCE_HOURS = 6;
+
+function estimatedSiegeHours(s: GameState, target: SiegeTarget, tactics: RaiderTactics): number {
+  const { d, len, strength, order } = target;
+  const knownDefenders = tactics.visibleDefenders.get(d.id);
+  const defence =
+    d.owner === 'neutral'
+      ? balance.siege.neutralGuard
+      : balance.siege.militia + (knownDefenders ?? 2) * balance.recruit.startStrength;
+  const van = order.carrierId;
+  const travel = travelMs(len, van ? 'van' : 'foot', van ? s.carriers[van]?.wear : 0);
+  return travel / MS_PER_HOUR + balance.siege.baseHoursToFill * (1 + defence / strength);
+}
+
+function pickNamedSiege(
+  s: GameState,
+  me: Id,
+  targets: SiegeTarget[],
+  tactics: RaiderTactics,
+): SiegeTarget | undefined {
+  const compareIds = (a: SiegeTarget, b: SiegeTarget): number => {
+    if (a.d.id !== b.d.id) return a.d.id < b.d.id ? -1 : 1;
+    if (a.from === b.from) return 0;
+    return a.from < b.from ? -1 : 1;
+  };
+  const bySpeed = targets
+    .map((target) => ({ ...target, eta: estimatedSiegeHours(s, target, tactics) }))
+    .sort((a, b) => a.eta - b.eta || compareIds(a, b));
+  const fastest = bySpeed[0];
+  if (tactics.profile === 'territorial' && fastest) {
+    return bySpeed
+      .filter(({ eta }) => eta <= fastest.eta + WOLF_FRONTIER_ALLOWANCE_HOURS)
+      .map((target) => ({ ...target, ...border(s, me, target.d.id) }))
+      .sort(
+        (a, b) =>
+          Number(b.friendly > 0 && b.d.owner === 'neutral') -
+            Number(a.friendly > 0 && a.d.owner === 'neutral') ||
+          Number(b.friendly > 0) - Number(a.friendly > 0) ||
+          b.friendly - b.hostile - (a.friendly - a.hostile) ||
+          a.eta - b.eta ||
+          compareIds(a, b),
+      )[0];
+  }
+
+  return fastest;
+}
+
+function raiderTurn(s: GameState, me: Id, tactics?: RaiderTactics): Order[] {
   const budget = budgetFor(s, me);
-  const orders = economy(s, me, budget, 6, RAIDER_BUILDINGS);
-  const want = nextWant(s, me, RAIDER_BUILDINGS);
+  const buildings = tactics?.profile === 'territorial' ? TERRITORIAL_BUILDINGS : RAIDER_BUILDINGS;
+  const orders = economy(s, me, budget, 6, buildings);
+  const want = nextWant(s, me, buildings);
   // Raiding comes first, and the raiders' one van is their raiding engine: every errand that
   // takes it away (shopping runs, staging, fetching) cost more raids than the buildings were
   // worth in the harness (see "Bot building" in the sim spec). So a raider builds from what its
@@ -403,18 +549,39 @@ export const raider: Bot = (s, me) => {
   const campaigning =
     Object.values(s.sieges).some((g) => g.attacker === me) ||
     Object.values(s.movements).some((m) => m.owner === me && m.kind === 'siege');
-  if (campaigning) return [...orders, ...ambushOrders(s, me), ...errands()];
+  if (campaigning) {
+    return [
+      ...orders,
+      ...ambushOrders(s, me, tactics?.profile, tactics?.profile === 'opportunist'),
+      ...errands(),
+    ];
+  }
+  if (tactics?.profile === 'opportunist') {
+    const hoursIntoDay = ((s.nowMs - s.season.startMs) / MS_PER_HOUR) % 24;
+    if (hoursIntoDay < KESTREL_AMBUSH_WINDOW_HOURS) {
+      const opportunities = ambushOrders(
+        s,
+        me,
+        tactics.profile,
+        hoursIntoDay < KESTREL_AMBUSH_SETUP_HOURS,
+      ).filter((order) => validateOrder(s, { actorId: me, order }).ok);
+      if (opportunities.length) return [...orders, ...opportunities, ...errands()];
+    }
+  }
+  const namedTargets: SiegeTarget[] = [];
   for (const base of mine(s, me)) {
     const crews = idleCrews(s, base.id, me);
     if (crews.length === 0) continue;
     const van = vanAt(s, base.id, me);
-    const squad = crews.slice(0, van ? 2 : 1).map((c) => c.id);
+    const selected = crews.slice(0, van ? 2 : 1);
+    const squad = selected.map((c) => c.id);
     const targets = Object.values(s.districts)
       .filter(
         (d) =>
           d.kind !== 'hub' &&
           d.owner !== me &&
           d.frontier !== 'surveying' &&
+          (!tactics || !s.sieges[d.id]) &&
           !(d.protectedUntilMs && d.protectedUntilMs > s.nowMs),
       )
       .map((d) => {
@@ -424,37 +591,89 @@ export const raider: Bot = (s, me) => {
         const weak = !!rival && rival.score < (s.players[me]?.score ?? 0);
         return { d, len, cost: weak ? len * WEAK_RIVAL_DISCOUNT : len };
       })
-      .filter((t) => Number.isFinite(t.len))
-      .sort((a, b) => a.cost - b.cost || (a.d.id < b.d.id ? -1 : 1));
-    const target = targets[0];
+      .filter((t) => Number.isFinite(t.len));
+    if (tactics) {
+      for (const { d, len } of targets) {
+        const order: Extract<Order, { type: 'siege' }> = {
+          type: 'siege',
+          carrierId: van,
+          crewIds: squad,
+          target: d.id,
+        };
+        if (!validateOrder(s, { actorId: me, order }).ok) continue;
+        const strength = Math.max(
+          1,
+          selected.reduce((sum, crew) => sum + crew.strength, 0),
+        );
+        namedTargets.push({ d, len, from: base.id, order, strength });
+      }
+      continue;
+    }
+    const target = targets.sort((a, b) => a.cost - b.cost || (a.d.id < b.d.id ? -1 : 1))[0];
     if (!target) continue;
     orders.push({ type: 'siege', carrierId: van, crewIds: squad, target: target.d.id });
-    break;
+    return [...orders, ...errands()];
   }
-  return [...orders, ...errands()];
-};
+  const named = tactics ? pickNamedSiege(s, me, namedTargets, tactics) : undefined;
+  if (named) return [...orders, named.order, ...errands()];
+  return [
+    ...orders,
+    ...(tactics?.profile === 'opportunist' ? ambushOrders(s, me, tactics.profile) : []),
+    ...errands(),
+  ];
+}
+
+/** Sends its crews at the nearest district it does not own (neutral plots first on ties). */
+export const raider: Bot = (s, me) => raiderTurn(s, me);
 
 /**
  * Crews waiting at a hub carry what was bought there home (the goods the next building needs go
  * to that district, the rest to the home warehouse), or just walk home when nothing is left.
  */
-function bringHome(s: GameState, me: Id, want: Want | null): Order[] {
+type KnownAmbushes = readonly (readonly [Id, Id])[];
+
+interface MerchantFleet {
+  readonly returnVehicle: 'mule' | 'runner';
+  readonly ambushes: KnownAmbushes;
+  /** Gilt holds off on optional purchases until its first Mule is affordable. */
+  readonly savingForMule?: boolean;
+}
+
+function avoidsKnownAmbush(s: GameState, from: Id, to: Id, ambushes: KnownAmbushes): boolean {
+  const path = shortestRoute(s.graph, from, to);
+  return (
+    !!path &&
+    !path.route.some((next, index) => {
+      const before = path.route[index - 1];
+      return ambushes.some(
+        ([a, b]) => (a === before && b === next) || (a === next && b === before),
+      );
+    })
+  );
+}
+
+function bringHome(s: GameState, me: Id, want: Want | null, fleet?: MerchantFleet): Order[] {
   const keep = keepGoods(want);
   const orders: Order[] = [];
   const player = s.players[me];
   if (!player) return orders;
+  const assigned = new Set<Id>();
   // The van waits at the hub: send the crew home once the hub stash is sold out.
   for (const crew of Object.values(s.crews)) {
     if (crew.owner !== me || !('at' in crew.loc) || crew.readyAtMs > s.nowMs) continue;
     const here = s.districts[crew.loc.at];
     const home = mine(s, me)[0];
     if (here?.kind === 'hub' && home) {
+      const preferred = fleet ? carrierAt(s, here.id, me, fleet.returnVehicle) : null;
       const van = vanAt(s, here.id, me);
+      const ride = preferred && !assigned.has(preferred) ? preferred : van;
+      const kind = ride && ride === preferred && fleet ? fleet.returnVehicle : 'van';
+      if (fleet && ride && assigned.has(ride)) continue;
       const stash = player.stash[here.id];
       // What was bought here (the goods the next building needs first, then supplies), one van-load.
       const cargo: Partial<Goods> = {};
-      let room = VAN_CARGO;
-      const order = [...GOODS].sort(
+      let room = balance.carriers[kind].cargo;
+      const priority = [...GOODS].sort(
         (x, y) => Number(want?.short[y] ? 1 : 0) - Number(want?.short[x] ? 1 : 0),
       );
       // The van needs its fuel for the way home: power that is not in a warehouse stays behind.
@@ -462,12 +681,12 @@ function bringHome(s: GameState, me: Id, want: Want | null): Order[] {
       const tripFuel =
         Math.ceil(
           fuelUnitsFor(
-            'van',
+            kind,
             Math.max(length(s, here.id, home.id), want ? length(s, here.id, want.district.id) : 0),
           ),
         ) + 1;
       const fuelHere = Math.max(0, tripFuel - Math.floor(inWarehouses));
-      for (const g of order) {
+      for (const g of priority) {
         const qty = Math.min(
           room,
           Math.floor(toUnits(stash?.[g] ?? 0)) - (g === 'power' ? fuelHere : 0),
@@ -479,11 +698,13 @@ function bringHome(s: GameState, me: Id, want: Want | null): Order[] {
       const forBuilding = !!want && GOODS.some((g) => want.short[g] > 0 && (cargo[g] ?? 0) > 0);
       // Carry the goods bought here back: to the district that is building, else the warehouse.
       const to = forBuilding && want ? want.district.id : home.id;
-      if (van && Object.keys(cargo).length > 0) {
-        orders.push({ type: 'haul', carrierId: van, crewIds: [crew.id], to, cargo });
-      } else {
-        orders.push({ type: 'move', carrierId: van, crewIds: [crew.id], to: home.id });
-      }
+      const order: Order =
+        ride && Object.keys(cargo).length > 0
+          ? { type: 'haul', carrierId: ride, crewIds: [crew.id], to, cargo }
+          : { type: 'move', carrierId: ride, crewIds: [crew.id], to: home.id };
+      if (fleet && !avoidsKnownAmbush(s, here.id, order.to, fleet.ambushes)) continue;
+      if (fleet && ride) assigned.add(ride);
+      orders.push(order);
     }
   }
   return orders;
@@ -500,9 +721,10 @@ function resupply(
   budget: Budget,
   want: Want | null,
   reserve = SETTLE_RESERVE,
+  fleet?: MerchantFleet,
 ): Order[] {
   const keep = keepGoods(want);
-  const orders: Order[] = bringHome(s, me, want);
+  const orders: Order[] = bringHome(s, me, want, fleet);
   const player = s.players[me];
   if (!player) return orders;
   // Short on supplies for the next settlement: buy a van-load from the civic traders.
@@ -516,7 +738,7 @@ function resupply(
   const wantsPlot = Object.values(s.districts).some(
     (d) => d.kind !== 'hub' && d.owner === 'neutral' && d.frontier === 'open',
   );
-  if (home && wantsPlot && !hasStash && !inFlight) {
+  if (home && wantsPlot && !hasStash && !inFlight && !fleet?.savingForMule) {
     const have = toUnits(budget.warehouse[home.id]?.supplies ?? 0);
     const hub = cheapestHubFor(s, home.id, 'supplies');
     const book = hub ? s.markets[hub.id]?.supplies : undefined;
@@ -671,7 +893,14 @@ function shopOrders(
 }
 
 /** Hauls the biggest spare pile from a home warehouse to the nearest hub. */
-function haulToHub(s: GameState, me: Id, keep: Set<Good>, escort = false): Order[] {
+function haulToHub(
+  s: GameState,
+  me: Id,
+  keep: Set<Good>,
+  escort = false,
+  ambushes?: KnownAmbushes,
+  valuableEscort = false,
+): Order[] {
   const orders: Order[] = [];
   for (const base of mine(s, me)) {
     const idle = idleCrews(s, base.id, me);
@@ -703,17 +932,20 @@ function haulToHub(s: GameState, me: Id, keep: Set<Good>, escort = false): Order
     // takes the goods now, rather than a longer trip to the best-paying one.
     const crowded = totalGoods(base.warehouse) >= 0.85 * warehouseCapacity(base);
     const short = starved(s, me, SETTLE_RESERVE);
+    const availableHubs = (): District[] =>
+      Object.values(s.districts).filter(
+        (d) => d.kind === 'hub' && (!ambushes || avoidsKnownAmbush(s, base.id, d.id, ambushes)),
+      );
     const hub =
       crowded || short
-        ? nearestHubTo(s, base.id)
-        : Object.values(s.districts)
-            .filter((d) => d.kind === 'hub')
-            .sort((a, b) => net(b) - net(a) || a.id.localeCompare(b.id))[0];
+        ? ambushes
+          ? availableHubs().sort((a, b) => length(s, base.id, a.id) - length(s, base.id, b.id))[0]
+          : nearestHubTo(s, base.id)
+        : availableHubs().sort((a, b) => net(b) - net(a) || a.id.localeCompare(b.id))[0];
     if (!hub) continue;
     const qty = Math.min(best.qty, 40);
     // A valuable load gets a second crew riding along as escort (the van has two seats).
-    const guards =
-      escort && qty >= ESCORT_FROM_UNITS && idle[1] ? [crew.id, idle[1].id] : [crew.id];
+    const guards = escort ? haulCrew(s, hub.id, best.good, qty, idle, valuableEscort) : [crew.id];
     orders.push({
       type: 'haul',
       carrierId: van,
@@ -724,6 +956,57 @@ function haulToHub(s: GameState, me: Id, keep: Set<Good>, escort = false): Order
     break;
   }
   return orders;
+}
+
+/** The Mule is worth dispatching when a safe route can move more than a Van load. */
+function bulkHaul(
+  s: GameState,
+  me: Id,
+  budget: Budget,
+  keep: Set<Good>,
+  ambushes: KnownAmbushes,
+  taken: readonly Order[],
+): Order[] {
+  const busy = new Set(taken.flatMap((order) => ('crewIds' in order ? order.crewIds : [])));
+  const capacity = balance.carriers.mule.cargo;
+  const power = Object.values(budget.warehouse).reduce((n, stock) => n + toUnits(stock.power), 0);
+  let best: { order: Order; value: number } | undefined;
+  for (const base of mine(s, me)) {
+    const mule = carrierAt(s, base.id, me, 'mule');
+    const crew = idleCrews(s, base.id, me).find((candidate) => !busy.has(candidate.id));
+    if (!mule || !crew) continue;
+    for (const good of GOODS) {
+      if (good !== 'supplies' && good !== 'power' && keep.has(good)) continue;
+      const reserve =
+        good === 'power'
+          ? 2 * FUEL_RESERVE
+          : good === 'supplies'
+            ? balance.settle.supplies + 25
+            : 0;
+      const stock = toUnits(budget.warehouse[base.id]?.[good] ?? 0);
+      const qty = Math.min(capacity, Math.floor(stock) - reserve);
+      if (qty <= VAN_CARGO) continue;
+      for (const [hub, books] of Object.entries(s.markets)) {
+        const book = books[good];
+        if (book.bidDepth <= 0 || !avoidsKnownAmbush(s, base.id, hub, ambushes)) continue;
+        const fuel = 2 * fuelUnitsFor('mule', length(s, base.id, hub));
+        if (power - (good === 'power' ? qty : 0) < fuel) continue;
+        const unitPrice = civicBid(book) / 100;
+        const fuelPrice = civicAsk(books.power) / 100;
+        const value = Math.min(qty, book.bidDepth) * unitPrice - fuel * fuelPrice;
+        if (value <= (best?.value ?? 0)) continue;
+        const order: Order = {
+          type: 'haul',
+          carrierId: mule,
+          crewIds: [crew.id],
+          to: hub,
+          cargo: { [good]: qty },
+        };
+        if (validateOrder(s, { actorId: me, order }).ok) best = { order, value };
+      }
+    }
+  }
+  return best ? [best.order] : [];
 }
 
 /** Settling is wanted but the home warehouse is short of supplies and the credits cannot cover them. */
@@ -765,9 +1048,25 @@ interface ContractPlan {
   maxQty: number;
   /** Only take a job whose trip fits in this share of its window, in percent. */
   tripPercent: number;
-  /** How to rank open contracts: by pay for the size, or by the shortest trip. */
-  prefer: 'pay' | 'near';
+  /** How to rank open contracts: by unit price, total payout, or quick suitable trips. */
+  prefer: 'pay' | 'near' | 'runner' | 'total';
   escort: boolean;
+  /** Named merchants check restrictions before shadowing another viable job. */
+  validateTake?: boolean;
+  ambushes?: KnownAmbushes;
+}
+
+/** Patrol escorts smaller loads only when the public trading value makes the extra crew worthwhile. */
+function haulCrew(
+  s: GameState,
+  hub: Id,
+  good: Good,
+  qty: number,
+  idle: readonly Crew[],
+  valuable: boolean,
+): Id[] {
+  const value = valuable && qty >= 15 && referenceValue(s, hub, good, qty) >= toAtoms(120);
+  return idle.slice(0, qty >= ESCORT_FROM_UNITS || value ? 2 : 1).map((crew) => crew.id);
 }
 
 const spareUnits = (base: District, good: Good): number =>
@@ -807,9 +1106,10 @@ export function contractOrders(s: GameState, me: Id, budget: Budget, plan: Contr
       );
       if (!idle[0] || !ride || qty < 1) continue;
       if (!Number.isFinite(length(s, base.id, c.hub))) continue;
+      if (plan.ambushes && !avoidsKnownAmbush(s, base.id, c.hub, plan.ambushes)) continue;
       const guards =
-        ride !== runner && plan.escort && qty >= ESCORT_FROM_UNITS && idle[1]
-          ? [idle[0].id, idle[1].id]
+        ride !== runner && plan.escort
+          ? haulCrew(s, c.hub, c.good, qty, idle, plan.prefer === 'total')
           : [idle[0].id];
       return [
         {
@@ -828,6 +1128,14 @@ export function contractOrders(s: GameState, me: Id, budget: Budget, plan: Contr
   for (const c of Object.values(s.contracts)) {
     if (c.status !== 'open' || c.poster === me || c.qty > plan.maxQty) continue;
     if (budget.credits < depositFor(c.reward)) continue;
+    if (
+      plan.validateTake &&
+      !validateOrder(s, {
+        actorId: me,
+        order: { type: 'contract.take', contractId: c.id },
+      }).ok
+    )
+      continue;
     for (const base of mine(s, me)) {
       const runner = carrierAt(s, base.id, me, 'runner');
       const byRunner = !!runner && c.qty <= RUNNER_CARGO;
@@ -835,6 +1143,7 @@ export function contractOrders(s: GameState, me: Id, budget: Budget, plan: Contr
       if (spareUnits(base, c.good) < c.qty) continue;
       const len = length(s, base.id, c.hub);
       if (!Number.isFinite(len)) continue;
+      if (plan.ambushes && !avoidsKnownAmbush(s, base.id, c.hub, plan.ambushes)) continue;
       const tripMs = travelMs(len, byRunner ? 'runner' : 'van');
       if (tripMs * 100 > c.hours * MS_PER_HOUR * plan.tripPercent) continue;
       // The van's power for the round trip should leave most of the pay (a runner burns little).
@@ -843,7 +1152,15 @@ export function contractOrders(s: GameState, me: Id, budget: Budget, plan: Contr
         fuelUnitsFor(byRunner ? 'runner' : 'van', len) *
         (balance.market.baseRefCents.power / 100);
       if (fuelCost * 100 > c.reward * CONTRACT_FUEL_PERCENT) continue;
-      const score = plan.prefer === 'near' ? -len : c.reward / c.qty;
+      // The courier merchant prefers a one-Runner load, then the quickest viable run.
+      const score =
+        plan.prefer === 'total'
+          ? c.reward
+          : plan.prefer === 'runner'
+            ? -tripMs - (c.qty > RUNNER_CARGO ? MS_PER_HOUR * 6 : 0)
+            : plan.prefer === 'near'
+              ? -len
+              : c.reward / c.qty;
       if (!best || score > best.score) best = { id: c.id, score };
     }
   }
@@ -884,6 +1201,8 @@ function postSupplyContract(s: GameState, me: Id, budget: Budget): Order[] {
 const TURTLE_BUILDINGS = (_d: District, index: number): BuildingType[] =>
   index === 0 ? ['workshop', 'walls', 'watchtower', 'depot'] : ['walls', 'watchtower', 'workshop'];
 const TURTLE_SHOP_RESERVE = 120;
+const GARRISON_ROSTER = 3;
+const GARRISON_SUPPLIES_RESERVE = 10;
 /**
  * Credits a merchant keeps back before it shops for buildings. Low (it was 400) since the nightly
  * city tax was removed: idle credits no longer drain away, so the merchant spends them on walls
@@ -891,11 +1210,40 @@ const TURTLE_SHOP_RESERVE = 120;
  */
 const MERCHANT_SHOP_RESERVE = 50;
 const HUNTER_SHOP_RESERVE = 400;
+const LOOKOUT_TOWER_RESERVE = 200;
+
+const holdOrders = (s: GameState, me: Id): Order[] =>
+  mine(s, me)
+    .filter((d) => d.stance !== 'hold')
+    .map((d) => ({ type: 'stance', districtId: d.id, stance: 'hold' }));
+
+/** Iron Orchard uses its completed Quarters to keep a small local detachment. */
+function garrisonRecruit(s: GameState, me: Id, budget: Budget): Order[] {
+  const cost = toAtoms(balance.recruit.credits);
+  if (budget.credits < cost + toAtoms(TURTLE_SHOP_RESERVE)) return [];
+  if (Object.values(s.crews).filter((crew) => crew.owner === me).length >= GARRISON_ROSTER)
+    return [];
+  for (const district of mine(s, me)) {
+    if (buildingLevel(district, 'quarters') === 0) continue;
+    const supplies = toAtoms(recruitSuppliesAt(district));
+    if (
+      (budget.warehouse[district.id]?.supplies ?? 0) <
+      supplies + toAtoms(GARRISON_SUPPLIES_RESERVE)
+    )
+      continue;
+    const order = { type: 'recruit', districtId: district.id } as const;
+    if (!validateOrder(s, { actorId: me, order }).ok) continue;
+    if (!spend(budget, district.id, { supplies })) continue;
+    budget.credits -= cost;
+    return [order];
+  }
+  return [];
+}
 
 /** Never attacks: recruits, walls and workshops everywhere, and keeps every district on hold. */
-export const turtle: Bot = (s, me) => {
+function turtleTurn(s: GameState, me: Id, garrison = false): Order[] {
   const budget = budgetFor(s, me);
-  // Saving for a settlement: recruits and buildings would eat the supplies it is buying.
+  // Reserve the regular economy turn for settlement logistics while supplies are short.
   const home = mine(s, me)[0];
   const saving =
     !!home &&
@@ -903,7 +1251,6 @@ export const turtle: Bot = (s, me) => {
     Object.values(s.districts).some(
       (d) => d.kind !== 'hub' && d.owner === 'neutral' && d.frontier === 'open',
     );
-  // Small, nearby jobs: the early income a new player can reach with one van-load.
   const jobs = contractOrders(s, me, budget, {
     maxQty: 20,
     tripPercent: 50,
@@ -912,8 +1259,10 @@ export const turtle: Bot = (s, me) => {
   });
   const want = nextWant(s, me, TURTLE_BUILDINGS);
   const keep = keepGoods(want);
+  const recruit = garrison ? garrisonRecruit(s, me, budget) : [];
   const plan = [
-    ...(saving ? [] : economy(s, me, budget, 6, TURTLE_BUILDINGS)),
+    ...recruit,
+    ...(saving ? [] : economy(s, me, budget, recruit.length ? 0 : 6, TURTLE_BUILDINGS)),
     ...(saving ? [] : stageGoods(s, me, want)),
     ...settleOrders(s, me, budget, SETTLE_RESERVE, 1),
     ...jobs,
@@ -926,22 +1275,70 @@ export const turtle: Bot = (s, me) => {
       : []),
     ...resupply(s, me, budget, want, SETTLE_RESERVE),
     ...(saving ? [] : shopOrders(s, me, budget, want, TURTLE_SHOP_RESERVE)),
-    ...mine(s, me).map((d): Order => ({ type: 'stance', districtId: d.id, stance: 'hold' })),
+    ...holdOrders(s, me),
   ];
   return avoidAmbushes(s, me, plan);
-};
+}
+
+export const turtle: Bot = (s, me) => turtleTurn(s, me);
+
+/** Keep power planned for a turtle's return haul available while the live orders are dispatched. */
+export function reserveReturnPower(s: GameState, orders: readonly Order[]): Order[] {
+  const loadingPower = new Set<Id>();
+  for (const order of orders) {
+    if (order.type !== 'haul' || !order.cargo.power) continue;
+    const crew = s.crews[order.crewIds[0] ?? ''];
+    if (crew && 'at' in crew.loc) loadingPower.add(crew.loc.at);
+  }
+  // A hub sale would drain the power the van has already planned to load.
+  return orders.filter(
+    (order) =>
+      order.type !== 'market.place' ||
+      order.side !== 'sell' ||
+      order.good !== 'power' ||
+      !loadingPower.has(order.hub),
+  );
+}
 
 /**
  * Carries its best stocked good to the nearest hub, sells whatever it holds there to the civic
  * traders, and buys supplies back when it is rich.
  */
-export const merchant: Bot = (s, me) => {
+export type MerchantProfile = 'bulk' | 'courier';
+
+function muleOrders(s: GameState, me: Id, budget: Budget): Order[] {
+  if (Object.values(s.carriers).some((c) => c.owner === me && c.kind === 'mule')) return [];
+  for (const base of mine(s, me)) {
+    if (buildingLevel(base, 'garage') < 1) continue;
+    const price = carrierPrice('mule', base);
+    if (budget.credits < toAtoms(price + GILT_OPERATING_RESERVE)) continue;
+    const order: Order = { type: 'carrier.buy', districtId: base.id, kind: 'mule' };
+    if (!validateOrder(s, { actorId: me, order }).ok) continue;
+    budget.credits -= toAtoms(price);
+    return [order];
+  }
+  return [];
+}
+
+function merchantTurn(
+  s: GameState,
+  me: Id,
+  profile?: MerchantProfile,
+  ambushes: KnownAmbushes = [],
+): Order[] {
   const budget = budgetFor(s, me);
   const carriers = Object.values(s.carriers).filter((c) => c.owner === me).length;
+  const bulk = profile === 'bulk';
+  const courier = profile === 'courier';
+  const preparingGarage = bulk && !mine(s, me).some((d) => buildingLevel(d, 'garage') > 0);
   // A Depot and a Garage (once it runs more than one carrier) at home; a Workshop elsewhere.
   const merchantBuildings = (_d: District, index: number): BuildingType[] =>
     index === 0
-      ? ['workshop', 'depot', ...(carriers >= 2 ? (['garage'] as const) : [])]
+      ? bulk
+        ? preparingGarage
+          ? ['garage']
+          : ['workshop', 'depot']
+        : ['workshop', 'depot', ...(carriers >= 2 ? (['garage'] as const) : [])]
       : ['workshop', 'walls'];
   const want = nextWant(s, me, merchantBuildings);
   const keep = keepGoods(want);
@@ -952,37 +1349,401 @@ export const merchant: Bot = (s, me) => {
   ];
   // Goods bought at a hub wait in the stash for a van: fetching them comes before the next job.
   const fetch = fetchOrders(s, me, keep);
+  const mulePurchase = bulk ? muleOrders(s, me, budget) : [];
+  const savingForMule =
+    bulk &&
+    !preparingGarage &&
+    mulePurchase.length === 0 &&
+    !Object.values(s.carriers).some((c) => c.owner === me && c.kind === 'mule');
+  const heldContract = bulk && Object.values(s.contracts).some((c) => c.taker === me);
+  const freight =
+    bulk && fetch.length === 0 && !heldContract
+      ? bulkHaul(s, me, budget, keep, ambushes, orders)
+      : [];
   const jobs =
-    fetch.length > 0
+    fetch.length > 0 || freight.length > 0
       ? []
       : contractOrders(s, me, budget, {
           maxQty: VAN_CARGO,
           tripPercent: 60,
-          prefer: 'pay',
+          prefer: courier ? 'runner' : 'pay',
           escort: true,
+          validateTake: profile !== undefined,
         });
   orders.push(
     ...sellStash(s, me, keep),
+    ...mulePurchase,
     ...jobs,
-    ...runnerOrders(s, me, budget, MERCHANT_RUNNER_SPARE),
+    ...(bulk
+      ? []
+      : runnerOrders(s, me, budget, courier ? LANTERN_RUNNER_SPARE : MERCHANT_RUNNER_SPARE)),
     ...fetch,
-    ...(jobs.length > 0 || fetch.length > 0 ? [] : haulToHub(s, me, keep, true)),
-    ...postSupplyContract(s, me, budget),
-    ...resupply(s, me, budget, want),
-    ...shopOrders(s, me, budget, want, MERCHANT_SHOP_RESERVE),
+    ...freight,
+    ...(jobs.length > 0 || fetch.length > 0 || freight.length > 0
+      ? []
+      : haulToHub(s, me, keep, true, bulk ? ambushes : undefined)),
+    ...(savingForMule ? [] : postSupplyContract(s, me, budget)),
+    ...resupply(
+      s,
+      me,
+      budget,
+      want,
+      SETTLE_RESERVE,
+      profile ? { returnVehicle: bulk ? 'mule' : 'runner', ambushes, savingForMule } : undefined,
+    ),
+    ...(savingForMule ? [] : shopOrders(s, me, budget, want, MERCHANT_SHOP_RESERVE)),
   );
-  return orders;
-};
+  return bulk
+    ? orders.filter((order) => {
+        if (order.type !== 'move' && order.type !== 'haul') return true;
+        const crew = s.crews[order.crewIds[0] ?? ''];
+        return (
+          !crew || !('at' in crew.loc) || avoidsKnownAmbush(s, crew.loc.at, order.to, ambushes)
+        );
+      })
+    : orders;
+}
+
+export const merchant: Bot = (s, me) => merchantTurn(s, me);
 
 const HUNTER_BUILDINGS = (_d: District, index: number): BuildingType[] =>
   index === 0 ? ['watchtower', 'workshop', 'garage'] : ['watchtower', 'workshop'];
 
+export type ConstructionFocus = 'turtle' | 'hunter' | 'garage' | 'lookout' | 'garrison';
+
+function hasQuarters(s: GameState, me: Id): boolean {
+  return mine(s, me).some(
+    (d) => buildingLevel(d, 'quarters') > 0 || d.construction?.building === 'quarters',
+  );
+}
+
+function constructionTargets(s: GameState, me: Id, focus: ConstructionFocus): BuildingType[] {
+  if (focus === 'turtle') return ['walls', 'watchtower'];
+  if (focus === 'garrison') {
+    return hasQuarters(s, me) ? ['walls', 'watchtower'] : ['quarters', 'walls', 'watchtower'];
+  }
+  if (focus === 'hunter' || focus === 'lookout') return ['watchtower'];
+  const garageReady = mine(s, me).some(
+    (d) => buildingLevel(d, 'garage') > 0 || d.construction?.building === 'garage',
+  );
+  return garageReady ? [] : ['garage'];
+}
+
+/** Score fresh sight along public roads, giving approaches to a hub extra weight. */
+function lookoutCoverage(s: GameState, covered: ReadonlySet<Id>, base: Id, hops: number): number {
+  const reached = new Set([base]);
+  for (let hop = 0; hop < hops; hop++) {
+    const before = new Set(reached);
+    for (const { a, b } of s.graph.edges) {
+      if (before.has(a)) reached.add(b);
+      if (before.has(b)) reached.add(a);
+    }
+  }
+  return s.graph.edges.reduce((score, { a, b }) => {
+    if (covered.has(a) || covered.has(b) || !(reached.has(a) || reached.has(b))) return score;
+    return score + (s.districts[a]?.kind === 'hub' || s.districts[b]?.kind === 'hub' ? 2 : 1);
+  }, 0);
+}
+
+/** Faction priorities stay eligible while the regular plan is saving supplies. */
+export function priorityBuild(
+  s: GameState,
+  me: Id,
+  focus: ConstructionFocus,
+): Extract<Order, { type: 'build' }> | null {
+  const targets = constructionTargets(s, me, focus);
+  if (focus === 'lookout') {
+    const covered = towerReach(s, (d) => d.owner === me);
+    return (
+      mine(s, me)
+        .flatMap((d) => {
+          const level = buildingLevel(d, 'watchtower');
+          const coverage = lookoutCoverage(s, covered, d.id, level + 2);
+          const order = { type: 'build', districtId: d.id, building: 'watchtower' } as const;
+          // Extend a staffed network only when it brings in appreciable new streets.
+          if (level > 0 && coverage < 3) return [];
+          if (!validateOrder(s, { actorId: me, order }).ok) return [];
+          return [{ order, level, coverage }];
+        })
+        .sort((a, b) => a.level - b.level || b.coverage - a.coverage)[0]?.order ?? null
+    );
+  }
+  for (const district of mine(s, me)) {
+    if (!canBuildAt(district)) continue;
+    for (const building of wantedAt(district, 0, targets)) {
+      const order: Extract<Order, { type: 'build' }> = {
+        type: 'build',
+        districtId: district.id,
+        building,
+      };
+      if (validateOrder(s, { actorId: me, order }).ok) return order;
+    }
+  }
+  return null;
+}
+
+/** A van makes space in the warehouse, sells the surplus, and picks up building materials. */
+export function buildingSupplyDeparture(
+  s: GameState,
+  me: Id,
+  focus: ConstructionFocus,
+  ambushes?: KnownAmbushes,
+): Extract<Order, { type: 'haul' }> | null {
+  const want = nextWant(s, me, constructionTargets(s, me, focus));
+  if (!want || want.short.parts <= 0) return null;
+  const base = want.district;
+  const van = vanAt(s, base.id, me);
+  const crew = idleCrews(s, base.id, me)[0];
+  const output = mainGood(base.kind);
+  const hub = ambushes
+    ? Object.values(s.districts)
+        .filter((d) => d.kind === 'hub' && avoidsKnownAmbush(s, base.id, d.id, ambushes))
+        .sort((x, y) => length(s, base.id, x.id) - length(s, base.id, y.id))[0]
+    : nearestHubTo(s, base.id);
+  if (!van || !crew || !hub) return null;
+  let cargo: CargoRequest;
+  if (focus === 'garage' || want.building === 'quarters') {
+    // Stage other stock at the hub as well when fresh local output would refill a partial load.
+    // Parts stay put; supplies and fuel keep enough on hand for normal operations.
+    let room = VAN_CARGO;
+    cargo = {};
+    const priorities = [
+      ...new Set<Good>(
+        output === 'power' || output === 'data' || output === 'supplies'
+          ? [output, 'data', 'power', 'supplies']
+          : ['data', 'power', 'supplies'],
+      ),
+    ];
+    for (const good of priorities) {
+      const reserve = good === 'power' ? FUEL_RESERVE : good === 'supplies' ? 30 : 0;
+      const qty = Math.min(room, Math.floor(toUnits(base.warehouse[good])) - reserve);
+      if (qty < 1) continue;
+      cargo[good] = qty;
+      room -= qty;
+    }
+    if (VAN_CARGO - room < 12) return null;
+  } else {
+    if (output === 'credits' || output === null || output === 'parts') return null;
+    const book = s.markets[hub.id]?.[output];
+    if (!book) return null;
+    const held = toUnits(buildCost(want.building, 1)[output]);
+    const holdFuel = output === 'power' ? FUEL_RESERVE : 0;
+    const qty = Math.min(VAN_CARGO, Math.floor(toUnits(base.warehouse[output]) - held - holdFuel));
+    if (qty < 12 || Math.floor(book.bidDepth) < 1) return null;
+    cargo = { [output]: qty };
+  }
+  const order: Extract<Order, { type: 'haul' }> = {
+    type: 'haul',
+    carrierId: van,
+    crewIds: [crew.id],
+    to: hub.id,
+    cargo,
+  };
+  return validateOrder(s, { actorId: me, order }).ok && avoidAmbushes(s, me, [order]).length
+    ? order
+    : null;
+}
+
+/** Completes a construction supply run while the room made by an outbound haul is still free. */
+export function buildingSupplyReturn(
+  s: GameState,
+  me: Id,
+  focus: ConstructionFocus,
+  hub: Id,
+  crewIds: readonly Id[],
+  ambushes?: KnownAmbushes,
+): Order[] {
+  const want = nextWant(s, me, constructionTargets(s, me, focus));
+  if (!want) return [];
+  if (ambushes && !avoidsKnownAmbush(s, hub, want.district.id, ambushes)) return [];
+  const player = s.players[me];
+  const van = vanAt(s, hub, me);
+  const crew = crewIds.find((id) => {
+    const c = s.crews[id];
+    return c?.owner === me && 'at' in c.loc && c.loc.at === hub && c.readyAtMs <= s.nowMs;
+  });
+  const distance = length(s, hub, want.district.id);
+  if (!player || !van || !crew || !Number.isFinite(distance)) return [];
+  const fuel = fuelUnitsFor('van', distance);
+  const pooled = mine(s, me).reduce((n, d) => n + toUnits(d.warehouse.power), 0);
+  if (pooled < fuel) return [];
+  const travelHours = travelMs(distance, 'van') / MS_PER_HOUR;
+  const openRoom = Math.max(
+    0,
+    Math.min(
+      VAN_CARGO,
+      roomFor(want) - Math.ceil(travelHours * productionPerHour(want.district)) - ROOM_SLACK,
+    ),
+  );
+  // Gilt Line can exchange its own replenishing surplus for garage parts. Preserve its local
+  // operating reserve and allow for the entire fuel charge coming from this store.
+  const output = mainGood(want.district.kind);
+  const canDisplace =
+    focus === 'garage' &&
+    want.building === 'garage' &&
+    (output === 'supplies' || output === 'data' || output === 'power') &&
+    want.short[output] === 0;
+  const spare = canDisplace
+    ? Math.max(
+        0,
+        Math.floor(toUnits(want.district.warehouse[output])) -
+          (output === 'supplies' ? 30 : output === 'power' ? FUEL_RESERVE + Math.ceil(fuel) : 0),
+      )
+    : 0;
+  let room = Math.min(VAN_CARGO, openRoom + spare);
+  if (room < 1 && focus !== 'garage') return [];
+
+  const orders: Order[] = [];
+  const keep = keepGoods(want);
+  let credits = toUnits(player.credits);
+  // Only count the city bids known to be available from this hub.
+  for (const order of sellStash(s, me, keep)) {
+    if (order.type !== 'market.place' || order.hub !== hub) continue;
+    const book = s.markets[hub]?.[order.good];
+    const qty = Math.min(order.qty, Math.floor(book?.bidDepth ?? 0));
+    if (qty < 1) continue;
+    orders.push({ ...order, qty });
+    credits += (qty * order.price) / 100;
+  }
+  const cargo: CargoRequest = {};
+  const reserve =
+    focus === 'garage' || want.building === 'quarters' ? SPECIAL_BUILD_CASH_RESERVE : 20;
+  for (const good of GOODS) {
+    const need = Math.min(room, Math.ceil(toUnits(want.short[good])));
+    if (need < 1) continue;
+    const stash = Math.floor(toUnits(player.stash[hub]?.[good] ?? 0));
+    const book = s.markets[hub]?.[good];
+    const price = book ? civicAsk(book) : 0;
+    const qty = price
+      ? Math.min(
+          need - Math.min(need, stash),
+          Math.floor(book?.askDepth ?? 0),
+          Math.max(0, Math.floor(((credits - reserve) * 100) / price)),
+        )
+      : 0;
+    if (qty > 0) {
+      orders.push({ type: 'market.place', hub, side: 'buy', good, price, qty });
+      credits -= (price * qty) / 100;
+    }
+    const load = Math.min(need, stash + qty);
+    if (load > 0) {
+      cargo[good] = load;
+      room -= load;
+    }
+  }
+  if (Object.keys(cargo).length === 0) {
+    return focus === 'garage' || focus === 'lookout' || want.building === 'quarters'
+      ? [...orders, { type: 'move', carrierId: van, crewIds: [crew], to: want.district.id }]
+      : [];
+  }
+  const displaced = canDisplace && GOODS.reduce((n, good) => n + (cargo[good] ?? 0), 0) > openRoom;
+  return avoidAmbushes(s, me, [
+    ...orders,
+    {
+      type: 'haul',
+      carrierId: van,
+      crewIds: [crew],
+      to: want.district.id,
+      cargo,
+      ...(displaced ? { makeRoom: output } : {}),
+    },
+  ]);
+}
+
+export type HunterProfile = 'lookout' | 'escort';
+
+/** A lookout's fallback is a short, valuable haul, not a replacement for an existing safe haul. */
+function lookoutDetour(
+  s: GameState,
+  me: Id,
+  budget: Budget,
+  proposed: Order | undefined,
+  busy: readonly Order[],
+  ambushes: KnownAmbushes,
+): Extract<Order, { type: 'haul' }> | null {
+  if (proposed?.type !== 'haul' || !proposed.carrierId) return null;
+  const crew = s.crews[proposed.crewIds[0] ?? ''];
+  const carrier = s.carriers[proposed.carrierId];
+  if (!crew || !('at' in crew.loc) || !carrier) return null;
+  const from = crew.loc.at;
+  const stock = budget.warehouse[from];
+  if (!stock || s.districts[proposed.to]?.kind !== 'hub') return null;
+  if (
+    busy.some(
+      (o) =>
+        ('carrierId' in o && o.carrierId === carrier.id) ||
+        ('crewIds' in o && o.crewIds?.some((id) => proposed.crewIds.includes(id))),
+    )
+  )
+    return null;
+  if (avoidsKnownAmbush(s, from, proposed.to, ambushes)) return null;
+  const direct = shortestRoute(s.graph, from, proposed.to);
+  const bypass = shortestRouteAvoiding(s.graph, from, proposed.to, ambushes);
+  if (!direct || !bypass) return null;
+  const directMs = travelMs(direct.lengthM, carrier.kind, wearOf(carrier));
+  const bypassMs = travelMs(bypass.lengthM, carrier.kind, wearOf(carrier));
+  if (bypassMs - directMs > Math.min(directMs, MS_PER_HOUR / 2)) return null;
+  const fuel = fuelFor(carrier.kind, bypass.lengthM);
+  const extraFuel = fuel - fuelFor(carrier.kind, direct.lengthM);
+  if (extraFuel > toAtoms(1)) return null;
+  if (GOODS.some((good) => stock[good] < toAtoms(proposed.cargo[good] ?? 0))) return null;
+  const power = Object.values(budget.warehouse).reduce((total, goods) => total + goods.power, 0);
+  if (power - toAtoms(proposed.cargo.power ?? 0) < fuel) return null;
+  if (proposed.contractId) {
+    const contract = s.contracts[proposed.contractId];
+    if (
+      contract?.status !== 'taken' ||
+      contract.taker !== me ||
+      s.nowMs + bypassMs >= contract.dueMs
+    )
+      return null;
+  } else {
+    const value = GOODS.reduce(
+      (sum, good) => sum + referenceValue(s, proposed.to, good, proposed.cargo[good] ?? 0),
+      0,
+    );
+    if (value < toAtoms(120)) return null;
+  }
+  const order = { ...proposed, avoidAmbushes: true };
+  return validateOrder(s, { actorId: me, order }).ok ? order : null;
+}
+
+/** Keep a direct safe export unless the same load can reach its intended hub sooner by detour. */
+function improvesSafeExport(
+  s: GameState,
+  bypass: Extract<Order, { type: 'haul' }>,
+  ordinary: Order | undefined,
+  ambushes: KnownAmbushes,
+): boolean {
+  if (!ordinary) return true;
+  if (
+    ordinary.type !== 'haul' ||
+    ordinary.carrierId !== bypass.carrierId ||
+    ordinary.crewIds[0] !== bypass.crewIds[0] ||
+    GOODS.some((good) => ordinary.cargo[good] !== bypass.cargo[good])
+  )
+    return false;
+  const carrier = s.carriers[bypass.carrierId ?? ''];
+  const crew = s.crews[bypass.crewIds[0] ?? ''];
+  if (!carrier || !crew || !('at' in crew.loc)) return false;
+  const quicker = shortestRouteAvoiding(s.graph, crew.loc.at, bypass.to, ambushes);
+  const straight = shortestRoute(s.graph, crew.loc.at, ordinary.to);
+  if (!quicker || !straight) return false;
+  const leg = (distance: number): number => travelMs(distance, carrier.kind, wearOf(carrier));
+  return leg(straight.lengthM) - leg(quicker.lengthM) >= MS_PER_HOUR / 6;
+}
+
 /**
  * Watches the streets: a Watchtower in every district (raiders skip streets under a rival tower
  * they can see), escorted jobs with two crews in the van, and it holds hauls back while its own
- * sight shows an ambush on the route. It never attacks.
+ * sight shows an ambush on the route. It never starts a siege or ambush.
  */
-export const hunter: Bot = (s, me) => {
+function hunterTurn(
+  s: GameState,
+  me: Id,
+  profile?: HunterProfile,
+  ambushes?: KnownAmbushes,
+): Order[] {
   const budget = budgetFor(s, me);
   const want = nextWant(s, me, HUNTER_BUILDINGS);
   const keep = keepGoods(want);
@@ -991,35 +1752,77 @@ export const hunter: Bot = (s, me) => {
     ...settleOrders(s, me, budget, SETTLE_RESERVE, 1),
     ...stageGoods(s, me, want),
   ];
-  const fetch = fetchOrders(s, me, keep);
-  const jobs =
-    fetch.length > 0
+  const safe = (order: Order): boolean => {
+    if (!ambushes || (order.type !== 'haul' && order.type !== 'move')) return true;
+    if (order.type === 'haul' && order.avoidAmbushes) return true;
+    const crew = s.crews[order.crewIds[0] ?? ''];
+    return !!crew && 'at' in crew.loc && avoidsKnownAmbush(s, crew.loc.at, order.to, ambushes);
+  };
+  const fetch = fetchOrders(s, me, keep).filter(safe);
+  const contractPlan: ContractPlan = {
+    maxQty: VAN_CARGO,
+    tripPercent: 60,
+    prefer: profile === 'escort' ? 'total' : profile === 'lookout' ? 'near' : 'pay',
+    escort: true,
+    ...(ambushes ? { ambushes, validateTake: true } : {}),
+  };
+  const jobs = fetch.length > 0 ? [] : contractOrders(s, me, budget, contractPlan);
+  const canDetour = profile === 'lookout' && ambushes?.length && fetch.length === 0;
+  if (canDetour && jobs.length === 0) {
+    const blocked = contractOrders(s, me, budget, { ...contractPlan, ambushes: [] })[0];
+    if (blocked?.type === 'haul' && blocked.contractId) {
+      const bypass = lookoutDetour(s, me, budget, blocked, orders, ambushes);
+      if (bypass) jobs.push(bypass);
+    }
+  }
+  const exports =
+    jobs.length > 0 || fetch.length > 0
       ? []
-      : contractOrders(s, me, budget, {
-          maxQty: VAN_CARGO,
-          tripPercent: 60,
-          prefer: 'pay',
-          escort: true,
-        });
+      : haulToHub(s, me, keep, true, ambushes, profile === 'escort');
+  if (canDetour && jobs.length === 0) {
+    const blocked = haulToHub(s, me, keep, true)[0];
+    const bypass = lookoutDetour(s, me, budget, blocked, orders, ambushes);
+    if (bypass && improvesSafeExport(s, bypass, exports[0], ambushes))
+      exports.splice(0, exports.length, bypass);
+  }
   orders.push(
     ...sellStash(s, me, keep),
     ...jobs,
     ...runnerOrders(s, me, budget, MERCHANT_RUNNER_SPARE),
     ...fetch,
-    ...(jobs.length > 0 || fetch.length > 0 ? [] : haulToHub(s, me, keep, true)),
+    ...exports,
     ...resupply(s, me, budget, want),
-    ...shopOrders(s, me, budget, want, HUNTER_SHOP_RESERVE),
-    ...mine(s, me).map((d): Order => ({ type: 'stance', districtId: d.id, stance: 'hold' })),
+    ...shopOrders(
+      s,
+      me,
+      budget,
+      want,
+      profile === 'lookout' && want?.building === 'watchtower'
+        ? LOOKOUT_TOWER_RESERVE
+        : HUNTER_SHOP_RESERVE,
+    ),
+    ...holdOrders(s, me),
   );
-  return avoidAmbushes(s, me, orders);
-};
+  return avoidAmbushes(s, me, orders.filter(safe)).map((order) => {
+    if (profile !== 'escort' || order.type !== 'haul' || order.crewIds.length < 2) return order;
+    const roundTrip = { ...order, returnHome: true };
+    return validateOrder(s, { actorId: me, order: roundTrip }).ok ? roundTrip : order;
+  });
+}
+
+export const hunter: Bot = (s, me) => hunterTurn(s, me);
 
 /**
  * One street job per check-in, taken last so every other plan keeps its crews. A bot takes the
  * first offer that the normal order check accepts, with the van when one is idle at the
  * same district, and never uses a crew or carrier another order of this turn already names.
  */
-export function streetJobOrders(s: GameState, me: Id, taken: Order[]): Order[] {
+export function streetJobOrders(
+  s: GameState,
+  me: Id,
+  taken: Order[],
+  preferRunner = false,
+): Order[] {
   const player = s.players[me];
   if (!player || player.jobs.length === 0) return [];
   const used = new Set<Id>();
@@ -1033,6 +1836,8 @@ export function streetJobOrders(s: GameState, me: Id, taken: Order[]): Order[] {
     if (!crew) continue;
     const van = vanAt(s, base.id, me);
     const carriers = van && !used.has(van) ? [van, null] : [null];
+    const runner = preferRunner ? carrierAt(s, base.id, me, 'runner') : null;
+    if (runner && !used.has(runner)) carriers.unshift(runner);
     for (const job of player.jobs) {
       for (const carrierId of carriers) {
         const order: Order = { type: 'job.take', jobId: job.id, crewId: crew.id, carrierId };
@@ -1152,9 +1957,102 @@ const withJobs =
     return clears ? [...all, ...clearOrders(s, me, all, clears === 'near')] : all;
   };
 
+/** A patrol knows exactly the edge, expiry and estimated strength the player view reports. */
+function patrolClear(
+  s: GameState,
+  me: Id,
+  ambushes: readonly SeenAmbushView[],
+): Extract<Order, { type: 'ambush.clear' }> | null {
+  if (Object.values(s.movements).some((m) => m.owner === me && m.kind === 'clear')) return null;
+  const holdings = mine(s, me);
+  const power = holdings.reduce((total, d) => total + d.warehouse.power, 0);
+  const candidates = holdings.flatMap((base) => {
+    if (s.sieges[base.id]) return [];
+    const van = vanAt(s, base.id, me);
+    if (!van) return [];
+    const crews = idleCrews(s, base.id, me)
+      .filter((crew) => crew.strength >= 8)
+      .sort((a, b) => b.strength - a.strength || a.id.localeCompare(b.id))
+      .slice(0, 2);
+    if (crews.length < 2) return [];
+    const strength = crews.reduce((total, crew) => total + crew.strength, 0);
+    return ambushes.flatMap((ambush) => {
+      if (ambush.owner === me || estimateClear(strength, ambush).label === 'risky') return [];
+      const distance = Math.min(...ambush.edge.map((end) => length(s, base.id, end)));
+      if (!Number.isFinite(distance) || fuelFor('van', distance) > power) return [];
+      const eta = travelMs(distance, 'van', s.carriers[van]?.wear);
+      if (s.nowMs + eta >= ambush.untilMs) return [];
+      const order: Extract<Order, { type: 'ambush.clear' }> = {
+        type: 'ambush.clear',
+        ambushId: ambush.id,
+        crewIds: crews.map((crew) => crew.id),
+        carrierId: van,
+      };
+      // The fogged state does not fabricate opposing movements. The live engine validates sight
+      // and the ambush itself when the order is submitted.
+      return [{ order, eta, baseId: base.id }];
+    });
+  });
+  return (
+    candidates.sort(
+      (a, b) =>
+        a.eta - b.eta ||
+        a.baseId.localeCompare(b.baseId) ||
+        a.order.ambushId.localeCompare(b.order.ambushId),
+    )[0]?.order ?? null
+  );
+}
+
 export const BOTS: Record<BotKind, Bot> = {
   raider: withFuel(withJobs(raider)),
   turtle: withFuel(withJobs(turtle, 'near')),
   merchant: withFuel(withJobs(merchant)),
   hunter: withFuel(withJobs(hunter, 'any')),
 };
+
+/** Named live raiders keep the same fuel and street-job handling as the baseline role. */
+export function namedRaider(
+  s: GameState,
+  me: Id,
+  profile: RaiderProfile,
+  visibleDefenders: ReadonlyMap<Id, number>,
+): Order[] {
+  return withFuel(
+    withJobs((state, actor) => raiderTurn(state, actor, { profile, visibleDefenders })),
+  )(s, me);
+}
+
+/** Lookouts keep operations inside known safe corridors; patrols take credible clear opportunities. */
+export function namedHunter(
+  s: GameState,
+  me: Id,
+  profile: HunterProfile,
+  visibleAmbushes: readonly SeenAmbushView[],
+): Order[] {
+  if (profile === 'escort') {
+    const clear = patrolClear(s, me, visibleAmbushes);
+    if (clear) return [clear];
+  }
+  const edges = (
+    profile === 'lookout'
+      ? visibleAmbushes.filter((ambush) => ambush.owner !== me && ambush.untilMs > s.nowMs)
+      : visibleAmbushes
+  ).map((ambush) => ambush.edge);
+  return withFuel(withJobs((view, actor) => hunterTurn(view, actor, profile, edges)))(s, me);
+}
+
+/** Iron Orchard's local Quarters recruit shares the normal turtle economy and jobs. */
+export const garrisonTurtle = withFuel(withJobs((s, me) => turtleTurn(s, me, true), 'near'));
+
+/** Named merchants share the standard economy and normal order validation. */
+export function namedMerchant(
+  s: GameState,
+  me: Id,
+  profile: MerchantProfile,
+  ambushes: KnownAmbushes,
+): Order[] {
+  return withFuel((state, actor) => {
+    const orders = reserveReturnPower(state, merchantTurn(state, actor, profile, ambushes));
+    return [...orders, ...streetJobOrders(state, actor, orders, profile === 'courier')];
+  })(s, me);
+}

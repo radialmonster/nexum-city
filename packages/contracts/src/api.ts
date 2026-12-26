@@ -12,7 +12,9 @@ export const API_ERROR_CODES = [
   'username_taken',
   'rate_limited',
   'world_full',
+  'season_finale',
   'season_over',
+  'season_changed',
   'not_found',
   'no_route',
   'internal',
@@ -55,12 +57,22 @@ export const okResponseSchema = z.object({ ok: z.literal(true) });
 /** Crew names by player id: usernames for humans, crew names for bots. Public to every player. */
 export const crewNamesSchema = z.record(idSchema, z.string());
 
+/** Public play style, not the bot's current orders, resources or check-in schedule. */
+export const botStyleSchema = z.object({
+  role: z.enum(['raider', 'turtle', 'merchant', 'hunter']),
+  style: z.string(),
+  motto: z.string(),
+});
+export type BotStyle = z.infer<typeof botStyleSchema>;
+export const botStylesSchema = z.record(idSchema, botStyleSchema);
+
 export const meResponseSchema = z.object({
   ok: z.literal(true),
   account: accountSchema,
   playerId: idSchema,
   view: playerViewSchema,
   names: crewNamesSchema,
+  botStyles: botStylesSchema.optional(),
 });
 
 export const standingsResponseSchema = z.object({
@@ -70,7 +82,11 @@ export const standingsResponseSchema = z.object({
   names: crewNamesSchema,
 });
 
-export const placeOrderRequestSchema = z.strictObject({ order: orderSchema });
+export const placeOrderRequestSchema = z.strictObject({
+  order: orderSchema,
+  /** Season the player was looking at, so a draft cannot use a fresh world's reused unit IDs. */
+  seasonStartMs: z.number().int().optional(),
+});
 export const placeOrderResponseSchema = z.object({
   ok: z.literal(true),
   /** Position in the append-only input log; the order is durable once this is returned. */

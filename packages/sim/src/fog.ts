@@ -3,6 +3,7 @@ import { costCents, emptyValue } from './cost.js';
 import type { Ctx } from './ctx.js';
 import { civicAsk, civicBid } from './market.js';
 import { movementPosition, movementSegment } from './routing.js';
+import { scoutIntelFor } from './scouting.js';
 import { progressAt } from './siege.js';
 import {
   GOODS,
@@ -26,6 +27,9 @@ import {
   type Owner,
   type Player,
   type Pos,
+  type RaidInfo,
+  type ReservePlan,
+  type ScoutIntel,
   type Season,
   type Shortage,
   type Stance,
@@ -188,6 +192,8 @@ export interface SeenDistrictView {
   settling: SettlingView | null;
   /** Watchtower level (0 for none): a public landmark, so rivals can see it and plan around it. */
   watchtower: number;
+  /** Exact current fortifications only while this viewer's successful scout remains active. */
+  scoutIntel?: ScoutIntel;
 }
 
 export interface SettlingView {
@@ -239,6 +245,33 @@ export interface SeenAmbushView {
   strength: [number, number];
 }
 
+/** An active enemy ambush on a street with at least one end in the viewer's sight. */
+function isSeenEnemyAmbush(
+  m: Movement,
+  playerId: Id,
+  nowMs: number,
+  sight: ReadonlySet<Id>,
+): m is Movement & { raid: RaidInfo } {
+  return (
+    m.owner !== playerId &&
+    m.kind === 'ambush' &&
+    m.raid !== undefined &&
+    m.raid.untilMs > nowMs &&
+    (sight.has(m.raid.a) || sight.has(m.raid.b))
+  );
+}
+
+/** The exact same active ambush streets represented in the player's fogged view. */
+export function seenEnemyAmbushEdges(
+  state: GameState,
+  playerId: Id,
+): readonly (readonly [Id, Id])[] {
+  const sight = sightOf(state, playerId);
+  return Object.values(state.movements).flatMap((m) =>
+    isSeenEnemyAmbush(m, playerId, state.nowMs, sight) ? [[m.raid.a, m.raid.b] as const] : [],
+  );
+}
+
 /** One price level of a public book: total open units at a price. */
 export interface BookLevel {
   price: number;
@@ -277,6 +310,9 @@ export type ContractView = Omit<Contract, 'delivered' | 'paid'> & {
   paid: number | null;
 };
 
+/** Own movement detail, excluding the server-only route held in reserve. */
+export type OwnMovementView = Omit<Movement, 'settlementFallback'> & { fallbackTarget?: Id };
+
 export interface PlayerView {
   playerId: Id;
   nowMs: number;
@@ -293,13 +329,15 @@ export interface PlayerView {
     jobs: JobOffer[];
     /** When the next street job arrives (0 while the list is full). */
     jobNextMs: number;
+    /** The viewer's own one-shot defensive plan, if one is armed. */
+    reserve?: ReservePlan;
   };
   /** Public scoreboard: ranks and scores only. */
   standings: { rank: number; playerId: Id; score: number }[];
   districts: Record<Id, DistrictView>;
   crews: Record<Id, Crew>;
   carriers: Record<Id, Carrier>;
-  movements: Record<Id, Movement>;
+  movements: Record<Id, OwnMovementView>;
   /** Convoys of other players seen inside your sight. */
   convoys: SeenConvoyView[];
   /** Ambushes of other players on streets inside your sight (yours are in `movements`). */
@@ -381,6 +419,7 @@ export function viewFor(state: GameState, playerId: Id): PlayerView {
       // Open frontier plots are public: everyone sees them as "open for claim" (name, kind, open),
       // so a newcomer can order a settle without scouting. Beyond sight nothing else is shown.
       const inSight = sight.has(d.id);
+      const scoutIntel = inSight ? scoutIntelFor(state, playerId, d) : null;
       const presence: Record<Id, number> = {};
       for (const crew of inSight ? Object.values(state.crews) : []) {
         if (crew.owner !== playerId && 'at' in crew.loc && crew.loc.at === d.id) {
@@ -400,6 +439,7 @@ export function viewFor(state: GameState, playerId: Id): PlayerView {
             ? { owner: d.settling.owner, completesAtMs: d.settling.completesAtMs }
             : null,
         watchtower: inSight ? watchtowerLevel(d.buildings) : 0,
+        ...(scoutIntel ? { scoutIntel } : {}),
       };
     } else {
       districts[d.id] = { relation: 'remembered', ...base, lastKnownOwner: memory[d.id] ?? null };
@@ -410,18 +450,23 @@ export function viewFor(state: GameState, playerId: Id): PlayerView {
   for (const c of Object.values(state.crews)) if (c.owner === playerId) crews[c.id] = copy(c);
   const carriers: Record<Id, Carrier> = {};
   for (const c of Object.values(state.carriers)) if (c.owner === playerId) carriers[c.id] = copy(c);
-  const movements: Record<Id, Movement> = {};
+  const movements: Record<Id, OwnMovementView> = {};
   const convoys: SeenConvoyView[] = [];
   const ambushes: SeenAmbushView[] = [];
   for (const m of Object.values(state.movements)) {
     if (m.owner === playerId) {
-      movements[m.id] = copy(m);
+      const { settlementFallback, recoveryCarrierId, ...visible } = m;
+      movements[m.id] = copy({
+        ...visible,
+        ...(settlementFallback ? { fallbackTarget: settlementFallback.target } : {}),
+        ...(recoveryCarrierId && !m.recoveryReturn ? { recoveryCarrierId } : {}),
+      });
       continue;
     }
     if (m.kind === 'ambush' && m.raid) {
       const { a, b, untilMs } = m.raid;
       // Hidden unless the street is in sight; the target only learns when hit (`raid.hit`).
-      if (sight.has(a) || sight.has(b))
+      if (isSeenEnemyAmbush(m, playerId, state.nowMs, sight))
         ambushes.push({
           id: m.id,
           owner: m.owner,
@@ -515,6 +560,7 @@ export function viewFor(state: GameState, playerId: Id): PlayerView {
       rushUntilMs: player.rushUntilMs,
       jobs: copy(player.jobs),
       jobNextMs: player.jobNextMs,
+      ...(player.reserve ? { reserve: { ...player.reserve } } : {}),
     },
     standings: board,
     districts,

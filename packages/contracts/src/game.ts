@@ -2,8 +2,12 @@ import { z } from 'zod';
 import {
   buildingTypeSchema,
   carrierKindSchema,
+  crewKitSchema,
   goodSchema,
   idSchema,
+  orderErrorCodeSchema,
+  sellOnArrivalSchema,
+  hubCollectionSchema,
   sideSchema,
   stanceSchema,
 } from './orders.js';
@@ -63,12 +67,13 @@ export const crewSchema = z.object({
   strength: z.number(),
   loc: unitLocationSchema,
   readyAtMs: z.number(),
+  kit: crewKitSchema.optional(),
 });
 
 export const carrierSchema = z.object({
   id: idSchema,
   owner: idSchema,
-  kind: z.enum(['van', 'hauler', 'runner']),
+  kind: carrierKindSchema.exclude(['foot']),
   loc: unitLocationSchema,
   /** Road wear, 0 to 100. Absent means 0. Above 40 the carrier is slower (task 75). */
   wear: z.number().int().min(0).max(100).optional(),
@@ -119,6 +124,23 @@ export const movementSchema = z.object({
   sent: z.number().optional(),
   /** A haul that delivers to this contract. */
   contractId: idSchema.optional(),
+  /** The haul was dispatched with a prepaid empty return. */
+  returnHome: z.literal(true).optional(),
+  sellOnArrival: sellOnArrivalSchema.optional(),
+  /** The player opted in to avoiding spots known at dispatch. */
+  avoidAmbushes: z.literal(true).optional(),
+  makeRoom: goodSchema.optional(),
+  hubCollection: hubCollectionSchema.optional(),
+  /** The associated one-shot empty return movement. */
+  emptyReturn: z.literal(true).optional(),
+  /** The alternate frontier plot named for this primary settlement leg. */
+  fallbackTarget: idSchema.optional(),
+  /** This settlement already redirected to its alternate and cannot be recalled. */
+  fallbackLeg: z.literal(true).optional(),
+  /** Vehicle the crew is walking to pick up. */
+  recoveryCarrierId: idSchema.optional(),
+  /** Return from an attempted vehicle pickup. */
+  recoveryReturn: z.enum(['vehicle', 'foot']).optional(),
   /** A street job in progress (couriers are `haul` movements that carry one). */
   job: jobOfferSchema.optional(),
   raid: z
@@ -169,6 +191,11 @@ export const SIM_EVENT_KINDS = [
   'raid.repelled',
   'raid.evaded',
   'carrier.bought',
+  'crew.equipped',
+  'reserve.planned',
+  'reserve.cancelled',
+  'reserve.sent',
+  'reserve.missed',
   'carrier.worn',
   'carrier.repaired',
   'raid.spotted',
@@ -231,6 +258,46 @@ export const contractViewSchema = z.object({
 /** A district's capture bar as a player may see it (progress 0 to 1). */
 export const siegeViewSchema = z.object({ attacker: idSchema, progress: z.number() });
 
+/** A scout's exact fortifications, current in a live view and historical in its arrival event. */
+export const scoutIntelSchema = z.strictObject({
+  wallsLevel: z.number().int().min(0),
+  stance: stanceSchema,
+  untilMs: z.number().int(),
+});
+export type ScoutIntel = z.infer<typeof scoutIntelSchema>;
+
+/** Private arrival report for an optional one-shot limit sale. */
+export const autoSaleReportSchema = z.discriminatedUnion('status', [
+  z.strictObject({
+    ...sellOnArrivalSchema.shape,
+    status: z.literal('placed'),
+    qty: z.number().int().min(1),
+    orderId: idSchema,
+    remaining: z.number().int().min(0),
+  }),
+  z.strictObject({
+    ...sellOnArrivalSchema.shape,
+    status: z.literal('skipped'),
+    qty: z.number().int().min(0),
+    reason: z.union([z.literal(['no_whole_goods', 'market_unavailable']), orderErrorCodeSchema]),
+  }),
+]);
+export type AutoSaleReport = z.infer<typeof autoSaleReportSchema>;
+
+/** Private receipt for goods displaced in the recipient's warehouse by an incoming haul. */
+export const deliverySpaceReportSchema = z.strictObject({
+  good: goodSchema,
+  qty: z.number().positive(),
+});
+
+export const hubCollectionReportSchema = z.strictObject({
+  status: z.enum(['collected', 'empty', 'origin_lost']),
+  good: goodSchema,
+  qty: z.number().int().nonnegative(),
+  wanted: z.number().int().positive(),
+  home: idSchema,
+});
+
 const districtBase = {
   id: idSchema,
   name: z.string(),
@@ -271,6 +338,7 @@ export const districtViewSchema = z.discriminatedUnion('relation', [
     settling: z.object({ owner: idSchema, completesAtMs: z.number() }).nullable(),
     /** Watchtower level (0 for none), a public landmark. */
     watchtower: z.number().int().min(0).default(0),
+    scoutIntel: scoutIntelSchema.optional(),
   }),
   z.object({
     relation: z.literal('remembered'),
@@ -344,6 +412,14 @@ export const marketOrderSchema = z.object({
 });
 
 /** Mirrors `PlayerView` from `viewFor` in `@nexum/sim`: fogged, never holds rivals' private data. */
+export const reservePlanSchema = z.strictObject({
+  from: idSchema,
+  target: idSchema,
+  crewId: idSchema,
+  carrierId: idSchema.nullable(),
+});
+export type ReservePlan = z.infer<typeof reservePlanSchema>;
+
 export const playerViewSchema = z.object({
   playerId: idSchema,
   nowMs: z.number(),
@@ -369,6 +445,7 @@ export const playerViewSchema = z.object({
     jobs: z.array(jobOfferSchema),
     /** When the next street job arrives (0 while the list is full). */
     jobNextMs: z.number(),
+    reserve: reservePlanSchema.optional(),
   }),
   standings: z.array(scoreSchema),
   districts: z.record(idSchema, districtViewSchema),

@@ -4,9 +4,13 @@ import { clone, crewsOf, scenario, vanOf } from './fixtures.js';
 import { checkInvariants } from './invariants.js';
 import { validateOrder } from './orders.js';
 import { step } from './step.js';
-import type { GameState, Id, Order, OrderError } from './types.js';
+import type { GameState, Id, Order, OrderError, PurchasableCarrierKind } from './types.js';
 
-const buy = (districtId: Id): Order => ({ type: 'carrier.buy', districtId, kind: 'runner' });
+const buy = (districtId: Id, kind: PurchasableCarrierKind = 'runner'): Order => ({
+  type: 'carrier.buy',
+  districtId,
+  kind,
+});
 const err = (s: GameState, order: Order, actor = 'p1'): OrderError | null => {
   const v = validateOrder(s, { actorId: actor, order });
   return v.ok ? null : v.error;
@@ -47,6 +51,45 @@ describe('carrier.buy', () => {
       cur = step(cur, [{ actorId: 'p1', order: buy('d2_1') }], cur.nowMs + 1).state;
     }
     expect(err(cur, buy('d2_1'))).toBe('too_many_carriers');
+  });
+
+  it('sells one of each specialist across garages and removes the credits from circulation', () => {
+    const state = scenario();
+    const p = state.players['p1'];
+    const district = state.districts['d2_1'];
+    const otherDistrict = state.districts['d3_1'];
+    if (!p || !district || !otherDistrict) throw new Error('scenario player or districts missing');
+    const lockbox = buy(district.id, 'lockbox');
+    const mule = buy(district.id, 'mule');
+    p.credits = toAtoms(2500);
+    expect(err(state, lockbox)).toBe('garage_required');
+    expect(err(state, mule)).toBe('garage_required');
+    expect(err(state, buy('d0_0', 'mule'))).toBe('not_owner');
+    district.buildings.push({ type: 'garage', level: 2 });
+    otherDistrict.buildings.push({ type: 'garage', level: 1 });
+    const poor = clone(state);
+    const pp = poor.players['p1'];
+    if (!pp) throw new Error('scenario player missing');
+    pp.credits = toAtoms(1);
+    expect(err(poor, mule)).toBe('insufficient_credits');
+    const r = step(
+      state,
+      [lockbox, mule].map((order) => ({ actorId: 'p1', order })),
+      state.nowMs + 1,
+    );
+    const bought = r.events.filter((e) => e.kind === 'carrier.bought');
+    expect(bought.map((e) => e.data)).toEqual([
+      expect.objectContaining({ kind: 'lockbox', credits: balance.carrierShop.lockbox.credits }),
+      expect.objectContaining({ kind: 'mule', credits: balance.carrierShop.mule.credits }),
+    ]);
+    const debit = balance.carrierShop.lockbox.credits + balance.carrierShop.mule.credits;
+    expect(r.state.players['p1']?.credits).toBe(p.credits - toAtoms(debit));
+    for (const kind of ['lockbox', 'mule'] as const) {
+      const carrier = Object.values(r.state.carriers).find((c) => c.kind === kind);
+      expect(carrier).toMatchObject({ owner: 'p1', loc: { at: district.id } });
+      expect(err(r.state, buy(otherDistrict.id, kind))).toBe('too_many_carriers');
+    }
+    expect(checkInvariants(r.state)).toEqual([]);
   });
 });
 

@@ -1,4 +1,4 @@
-import type { BuildingType, CarrierKind, Good, Goods } from './types.js';
+import type { BuildingType, CarrierKind, Good, Goods, PurchasableCarrierKind } from './types.js';
 
 /**
  * Every tunable number in the simulation lives here (docs/rewrite/sim-spec.md).
@@ -46,6 +46,10 @@ export const balance = {
     van: { speed: 100, cargo: 40, toughness: 12, seats: 2, locked: false },
     hauler: { speed: 60, cargo: 150, toughness: 25, seats: 2, locked: false },
     runner: { speed: 160, cargo: 16, toughness: 3, seats: 1, locked: false },
+    lockbox: { speed: 80, cargo: 30, toughness: 26, seats: 1, locked: false },
+    mule: { speed: 85, cargo: 65, toughness: 8, seats: 1, locked: false },
+    crewbus: { speed: 72, cargo: 12, toughness: 15, seats: 3, locked: false },
+    lookout: { speed: 110, cargo: 8, toughness: 4, seats: 1, locked: false },
   } satisfies Record<CarrierKind, CarrierSpec>,
 
   /**
@@ -58,6 +62,31 @@ export const balance = {
     maxOwned: 2,
     /** The chance, in percent, that a raid strike on a Runner's convoy finds nothing to catch. */
     evadePercent: 35,
+  },
+
+  carrierShop: {
+    lockbox: { credits: 650, maxOwned: 1, garageLevel: 1 },
+    mule: { credits: 450, maxOwned: 1, garageLevel: 1 },
+    crewbus: { credits: 850, maxOwned: 1, garageLevel: 2 },
+    lookout: { credits: 700, maxOwned: 1, garageLevel: 2 },
+  } satisfies Record<
+    Exclude<PurchasableCarrierKind, 'runner'>,
+    { credits: number; maxOwned: number; garageLevel: number }
+  >,
+
+  /** The Lockbox loses this percentage of the cargo a raid could otherwise steal. */
+  lockboxStolenPercent: 50,
+
+  /** Whole credit prices and the combat-only effects of each permanent kit tier. */
+  crewKits: {
+    breach: {
+      1: { credits: 300, progressBonusPercent: 12 },
+      2: { credits: 600, progressBonusPercent: 20 },
+    },
+    bulwark: {
+      1: { credits: 250, defenceBonus: 4 },
+      2: { credits: 500, defenceBonus: 6 },
+    },
   },
 
   production: {
@@ -83,6 +112,7 @@ export const balance = {
       watchtower: { cost: { parts: 40 }, hours: 3, maxLevel: 2 },
       // Garage: faster carrier repair and a Runner discount at its district.
       garage: { cost: { parts: 50 }, hours: 3, maxLevel: 2 },
+      quarters: { cost: { parts: 45, supplies: 10 }, hours: 3, maxLevel: 2 },
     } satisfies Record<BuildingType, BuildingSpec>,
   },
 
@@ -111,7 +141,16 @@ export const balance = {
    * on foot burn none. Thousandths of a unit of power per kilometre.
    */
   fuel: {
-    milliPerKm: { foot: 0, van: 50, hauler: 100, runner: 20 } satisfies Record<CarrierKind, number>,
+    milliPerKm: {
+      foot: 0,
+      van: 50,
+      hauler: 100,
+      runner: 20,
+      lockbox: 50,
+      mule: 35,
+      crewbus: 80,
+      lookout: 35,
+    } satisfies Record<CarrierKind, number>,
   },
 
   /**
@@ -155,12 +194,14 @@ export const balance = {
   recruit: {
     credits: 150,
     supplies: 20,
+    quartersDiscountPerLevel: 5,
     readyMinutes: 30,
     startStrength: 10,
   },
 
   scout: {
     revealHours: 4,
+    lookoutRevealHours: 12,
   },
 
   siege: {
@@ -368,7 +409,7 @@ export const balance = {
     factor: 10,
     /** The starter civic contract reserved for a newcomer. */
     starter: { good: 'supplies', qty: 5, premiumPercent: 100, graceMinutes: 180 },
-    /** Goods a new home district starts with, exactly one level-1 Workshop (so the first build is not a 30 minute haul away) and 30 supplies, which with the 30 bought at the hub make the 60 a first settle needs. */
+    /** Goods in a newcomer warehouse. The parts and power cover its first Workshop, which must be built. */
     kit: { parts: 30, power: 20, supplies: 30 },
   },
 

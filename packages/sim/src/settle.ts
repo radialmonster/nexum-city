@@ -5,7 +5,7 @@ import { ensureFrontier } from './frontier.js';
 import { deposit } from './production.js';
 import { nearestOwned, refreshSiege, walkHome } from './siege.js';
 import type { System } from './systems.js';
-import type { Crew, District, Id, Movement } from './types.js';
+import type { Crew, District, GameState, Id, Movement, SettlementFallback } from './types.js';
 
 /**
  * Settling (task 54): a crew carries supplies to an open frontier plot. When it arrives, a
@@ -13,7 +13,8 @@ import type { Crew, District, Id, Movement } from './types.js';
  * timer ends first, the plot becomes the settler's district. The rules for contests:
  *
  * - the first settler to arrive holds the plot; a second settler who arrives later is turned
- *   back (`settle.failed`, reason `taken`), supplies refunded to their nearest district;
+ *   back (`settle.failed`, reason `taken`), supplies refunded to their nearest district unless
+ *   their one prepaid alternate was eligible;
  *   a carrier that raiders have robbed on the way (supplies short on arrival) fails the same way
  *   with reason `raided`, and what is left of its supplies goes home;
  * - an enemy siege on the plot fights the settlers plus the neutral guard; if the bar fills
@@ -21,6 +22,32 @@ import type { Crew, District, Id, Movement } from './types.js';
  *   `siege.ts` through `failSettle`); if the timer wins, the siege simply carries on against
  *   the new district.
  */
+
+export function isAvailableFrontier(d: District | undefined): boolean {
+  return (
+    d !== undefined &&
+    d.kind !== 'hub' &&
+    d.owner === 'neutral' &&
+    d.frontier === 'open' &&
+    !d.settling
+  );
+}
+
+/** An en-route loss of the first plot may activate the one prepaid contingency. */
+export function eligibleSettleFallback(state: GameState, m: Movement): SettlementFallback | null {
+  const fallback = m.settlementFallback;
+  if (
+    m.kind !== 'settle' ||
+    !fallback ||
+    m.fallbackLeg ||
+    m.recalledAtMs !== undefined ||
+    m.cargo.supplies < toAtoms(balance.settle.supplies)
+  )
+    return null;
+  const primary = state.districts[m.to];
+  if (!primary || (primary.owner === 'neutral' && !primary.settling)) return null;
+  return isAvailableFrontier(state.districts[fallback.target]) ? fallback : null;
+}
 
 /** Called when a settle movement arrives and was not recalled. The supplies are spent. */
 export function beginSettle(ctx: Ctx, m: Movement, crews: readonly Crew[]): void {

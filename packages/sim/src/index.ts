@@ -8,6 +8,7 @@ export type {
   DistrictView,
   MarketBookView,
   OwnDistrictView,
+  OwnMovementView,
   PlayerView,
   RememberedDistrictView,
   SeenAmbushView,
@@ -23,14 +24,34 @@ export { isProtected, progressAt, siegeDefence, siegeFraction } from './siege.js
 export { crossingTime } from './raid.js';
 export { estimateClear, pickClearCrews, pickClearCrewsOrWhy, visibleAmbush } from './clear.js';
 export type { ClearEstimate, ClearNone, ClearPick, ClearWorld } from './clear.js';
-export { fuelFor, fuelUnitsFor } from './fuel.js';
+export { fuelFor, fuelUnitsFor, haulFuelFor, haulFuelUnitsFor } from './fuel.js';
 export { isShort } from './shortage.js';
 export { applyOrder, validateOrder } from './orders.js';
-export { boardOf, depositFor, referenceValue } from './contracts.js';
+export { boardOf, contractWindowMs, depositFor, referenceValue } from './contracts.js';
 export { inRush, rushDuration, rushEndsAt, stripNewcomerPerks } from './rush.js';
 export { ATOMS_PER_CENT, civicAsk, civicBid } from './market.js';
-export { BOTS, merchant, raider, turtle } from './bots.js';
-export type { Bot, BotKind } from './bots.js';
+export {
+  BOTS,
+  priorityBuild,
+  buildingSupplyReturn,
+  buildingSupplyDeparture,
+  reserveReturnPower,
+  merchant,
+  namedMerchant,
+  namedRaider,
+  namedHunter,
+  garrisonTurtle,
+  raider,
+  turtle,
+} from './bots.js';
+export type {
+  Bot,
+  BotKind,
+  ConstructionFocus,
+  HunterProfile,
+  MerchantProfile,
+  RaiderProfile,
+} from './bots.js';
 export { replay, runSeason, seasonStart } from './harness.js';
 export type { SeasonOptions, SeasonResult } from './harness.js';
 export { checkInvariants } from './invariants.js';
@@ -39,14 +60,22 @@ export {
   deposit,
   mainGood,
   productionPerHour,
+  recruitSuppliesAt,
   totalGoods,
   warehouseCapacity,
 } from './production.js';
 export { createRng, nextFloat, nextInt, nextRange, nextU32, shuffle } from './rng.js';
-export { eta, movementPosition, movementProgress, shortestRoute, travelMs } from './routing.js';
+export {
+  eta,
+  movementPosition,
+  movementProgress,
+  shortestRoute,
+  shortestRouteAvoiding,
+  travelMs,
+} from './routing.js';
 export type { Eta, Route } from './routing.js';
 export { step } from './step.js';
-export { runnerPrice, slowPercentAt, wearOf } from './wear.js';
+export { carrierPrice, runnerPrice, slowPercentAt, wearOf } from './wear.js';
 export { dispatch, systems } from './systems.js';
 export type { Handlers, System } from './systems.js';
 export {
@@ -62,3 +91,10 @@ export * from './types.js';
 export { firstSession } from './session.js';
 export type { SessionResult } from './session.js';
 export { feeOn, upkeepDistricts } from './sink.js';
+export {
+  breachBonusPercent,
+  bulwarkDefenceBonus,
+  crewKitPrice,
+  quoteCrewKit,
+} from './crew-kits.js';
+export type { CrewKitContext, CrewKitQuote } from './crew-kits.js';
