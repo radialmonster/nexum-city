@@ -58,7 +58,7 @@ A player who checks in twice a day and queues sensible orders gets about as much
 
 ### A typical 15-minute visit
 
-1. **Catch up (1–2 minutes).** The "While you were away" panel plays back the last few hours on the map:
+1. **Catch up (1–2 minutes).** Open **Recent Activity** to review city events and jump to affected districts. Example events:
    - your hauler reached the Docks market;
    - Rival 3's convoy was spotted heading for Glass Ward;
    - your siege on Relay East is at 70%;
@@ -125,11 +125,11 @@ The city is bigger than one screen (see "The world"), so the map is a window you
 - A monospace "terminal" font for numbers and a clean condensed font for labels. HUD text scales up with the screen so it stays readable on a large monitor.
 - Tap a district for a radial menu: Attack, Reinforce, Build, Haul, Scout. Choosing one draws the route on the map with the ETA and risk before you confirm. The confirm card lets you pick the carrier and shows each one's ETA.
 - Orders in progress sit in a timeline strip along the bottom: one bar per crew, carrier or building, filling until it completes. It also shows incoming threats as red bars and an unconfirmed order as a dashed preview bar. A bar whose label does not fit keeps its label beside the bar, and on a phone stacks it above the track, so labels stay readable. The season-end modal hides the radial menu like every other modal.
-- **As built (tasks 41 to 44):** `/` is the playable game (`/map` and `/kit` stay as the demo and the kit). A sign-in and register screen comes first. The frame is the top bar (season and day, race bar, resource chips, alerts, clock), the "Recent Activity" feed on the left, the map in the centre and the district panel on the right, with the bottom timeline slot left empty for now. The feed is a list of event cards that fly the map to the place on click, rather than the replay described below, and the time of the last visit is kept in the browser. Below the compact width the side columns become a FEED / MAP / DISTRICT tab bar. Live updates use server-sent events and fall back to polling `/feed`. The confirm card shows the ETA and, for sieges, an odds estimate: a rival's garrison is fogged, so it counts the crews seen at their starting strength with no walls. Server rejections show as plain-language toasts.
+- **As built (tasks 41 to 44):** `/` is the playable game (`/map` and `/kit` stay as the demo and the kit). A sign-in and register screen comes first. The frame is the top bar (season and day, race bar, resource chips, alerts, clock), the "Recent Activity" feed on the left, the map in the centre and the district panel on the right, with Active orders along the bottom. The feed is a list of event cards that fly the map to the place on click, rather than the replay described below, and the time of the last visit is kept in the browser. Below the compact width the side columns become a FEED / MAP / ORDERS / DISTRICT tab bar. Live updates use server-sent events and fall back to polling `/feed`. The confirm card shows the ETA and, for sieges, an odds estimate: a rival's garrison is fogged, so it counts the crews seen at their starting strength with no walls. Server rejections show as plain-language toasts.
 - **As built (task 64 and follow-ups):** The server adds a `names` map (player id to crew name) to `/me` and `/standings`, validated by the contracts schemas, and every screen shows crew names (race bar, district owner, dossier, battle report); reports say "you" and "your crews" for the player. In the feed, `siege.started` opens a running siege card that folds in each `combat.round` ("Round N: attack X against defence Y") and closes on `siege.captured` or `siege.broken`; clicking it opens the battle report with every round so far. With no district selected the district panel shows an empire summary (districts, crews, carriers, income per hour, besieged count, a fly-to button per district). On phones the tab bar is FEED / MAP / ORDERS / DISTRICT, the map controls sit on a solid backing, tapping a plot keeps the Map tab and shows its radial (an order is plot, order, then one confirm tap on the confirm card, whose crew is pre-picked; the radial has a DETAILS item that opens the District tab), panels (market, report, dossier, confirm card) pull the Map tab forward and cover the map, and every button and tab is at least the `size.touch` token (44 px). Capture rings on the map are drawn with a `moveTo` before the arc so no stray line is drawn.
-- "While you were away" plays as a short map replay with event cards, like a security-camera feed. A scrubber shows the whole time away with a coloured tick per event. During replay the map turns amber, live units are hidden and past movements are drawn as ghost trails.
+- **Proposed replay:** Recent Activity could play as a short map replay with event cards, like a security-camera feed. A scrubber shows the whole time away with a coloured tick per event. During replay the map turns amber, live units are hidden and past movements are drawn as ghost trails.
 
-Click the **Recent Activity**, district, **What to do first**, or **Active orders** heading to open the panel in a larger window. Recent Activity keeps the same live events and filter, and selecting a district entry still takes you to its location on the map. Other game windows use the same responsive layout. Haul confirmations keep the route visible on desktop and identify the driver and escorts in the crew picker.
+Click the **Recent Activity**, district, **What to do first**, or **Active orders** heading to open the panel in a larger window. Recent Activity keeps the same live events and filter, and selecting a district entry still takes you to its location on the map. Other game windows use the same responsive layout. Haul confirmations keep the route visible on desktop. Choose a carrier with a spare seat, then use **Add escort** or select another ready crew at the departure district. The first selected crew drives and contributes half strength against raids. Each extra crew contributes full strength. Adding an escort preserves the driver even when the escort appears earlier in the roster.
 
 - The live feed summarizes your settlements, captures, losses, finished builds or upgrades, finished street jobs, haul arrivals, contracts you completed as taker, and hits on your convoys since the last visit. The counts cover only recent events available to the client and ignore unrelated city news. Haul arrivals do not promise the full cargo survived. Alerts jump to active threats. On a phone, orders open above the current tab and return there on close. Trading for power can launch a pickup and delivery without discarding the original order.
 - A besieged owned district offers SEND RELIEF when a ready crew can travel from a friendly district or hub. It estimates the fastest affordable route, won't draft from another besieged district, and opens a normal editable Move rather than dispatching on click. Orders that pull the last garrison out warn which district is left to its militia. A failed claim in the recent feed can jump to a different open plot. Settlement drafts exclude hub stashes and start with the fastest affordable dispatch from a ready, stocked owned district when possible.
@@ -287,7 +287,7 @@ How the server runs them (tasks 51 to 53): bots are real players with a row in `
 
 ## Away from the game
 
-- The **"While you were away" replay** is the heart of each visit: a short animated playback on the map plus a list of events.
+- The proposed **Recent Activity replay** would combine a short animated playback on the map plus a list of events.
 - **Notifications** (browser push, and later on Android) only for things that matter:
   - your district is under siege;
   - your convoy was raided;
@@ -313,7 +313,7 @@ How the server runs them (tasks 51 to 53): bots are real players with a row in `
 - **Markets:** one market per hub with civic baseline traders and player listings.
 - **Bots:** 3 bots with 3 personalities.
 - **Season:** a 7-day test season with a leaderboard.
-- **Catching up:** the "While you were away" event list (the animated replay comes in milestone 2).
+- **Catching up:** the Recent Activity event list. Animated replay is proposed.
 - **Accounts:** username and password, like today.
 
 **Milestone 2:**
@@ -370,7 +370,7 @@ How the server runs them (tasks 51 to 53): bots are real players with a row in `
 
 1. Do the timer lengths look right? Travel 15–90 minutes, captures 6–12 hours, builds 1–8 hours.
 2. Are the goods right? Parts, power, data and supplies, plus credits.
-3. Should trade volume count toward season score, or only territory?
+3. Does the current split between territory, capped trade points and contract rewards feel balanced?
 4. Do the bot names and personalities need flavour (real rival gang names and faces)?
 5. ~~Should this live in this repo or a new one?~~ Decided 2026-11-22: this repo (ADR 0030).
 

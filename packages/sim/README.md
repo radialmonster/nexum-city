@@ -18,7 +18,7 @@ const { state, events } = step(prev, inputs, toMs);
 
 ## Systems
 
-`src/systems.ts` holds the registry: `System = { name, settle?, handlers? }`. Today: `travel`, `production`, `construction`. Siege, markets, fog and scoring are systems; the frontier (task 1A) plugs in by adding a system and extending the `QueuedEvent` union.
+`src/systems.ts` holds the registry: `System = { name, settle?, handlers? }`. It includes travel, raids, wear, production, construction, siege, scoring, markets, contracts, shortages, credit sinks, jobs, newcomer rush, frontier growth, settlement and fog. See [the registry](src/systems.ts) for execution order.
 
 ## Events
 

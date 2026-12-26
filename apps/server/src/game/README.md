@@ -43,6 +43,8 @@ Errors are `{ok:false, error, ...}` with a typed code (the sim's order codes plu
 
 ## Local test clock
 
+See the [PowerShell runbook](../../../../README.md#run-locally) for development, saved playtests, health checks and shutdown. Startup catches up to the wall clock when it is ahead. A development save already in the future resumes from its saved game time. The configured speed applies while the server runs.
+
 Start the server with `DEV_SEED=true`, a separate `DATA_DIR`, and a free `PORT` to test on a copy of a running save. The test server listens on `127.0.0.1`. After signing in, the game shows **+15 min**, **+1 hour**, and **+6 hours** above the map. **Next timer** can jump right to your next construction, arrival, settlement, crew readiness, ambush expiry or contract deadline when an exact time is known. Each jump processes orders, season transitions, and scheduled bot check-ins. The clock is saved with the test world, and a jump past the season end starts the next season in that copy.
 
 Set `DEV_BOT_ARRIVAL_CAP=16` to keep the first `BOT_COUNT` crews and add one bot every 12 game hours until 16 are active or the finale closes registration. This only applies with `DEV_SEED=true` and does not retire bots when a player joins. The schedule is based on the season start, so an older save may catch up with several arrivals at once. Use a fresh test world to watch them arrive one by one.

@@ -7,7 +7,7 @@ How we turn the design (`docs/design/rewrite-design.md`) and the mockup
 
 - **Owner:** radialmonster
 - **Started:** 2026-11-22
-- **Status:** Local playtest. The playable sim and asynchronous orders are in place. Keep current changes local while the overnight seasons and newcomer load tests run.
+- **Status:** Local playtesting paused. The [session handoff](tracker.md#session-handoff) records the latest verified build and [server instructions](../../README.md#run-locally).
 
 ## Goal
 
@@ -28,7 +28,7 @@ These apply to every phase, and to every agent working on the rewrite.
    - Screens are built from the shared UI kit.
 2. **The server is authoritative.** The client proposes; the server validates and decides. Inputs are validated at the API boundary with shared schemas.
 3. **The simulation is deterministic and pure.** `packages/sim` has no I/O, no wall clock and no randomness except a seeded RNG passed in. The same state plus the same inputs gives the same result, so a whole season can be replayed in tests.
-4. **Asynchronous by design.** No feature may require two players to be online together. Timers run in minutes to hours, offline defence works, and every visit starts with "while you were away".
+4. **Asynchronous by design.** No feature may require two players to be online together. Timers run in minutes to hours, offline defence works, and every visit starts with **Recent Activity**.
 5. **Fluid, large-screen-first UI.** Check every screen at 2560×1440 as well as 1920×1080 and on a phone. Text scales with the `--s` scale token.
 6. **Docs stay fresh.** Every change updates the design doc, this plan, the tracker or an ADR in the same commit when behaviour or a decision changes. Subagents must do the same.
 7. **Small footprint.** One Node process plus SQLite, under about 256 MB of RAM in the container.
@@ -109,7 +109,7 @@ Each phase ends with something you can open, run or test. Tasks and their status
 - Accounts: username and password, sessions.
 - A tick loop that runs every few seconds and catches up after downtime.
 - An order API that checks requests against `packages/contracts`.
-- A per-player view: what they can see through fog, and their "while you were away" event feed.
+- A per-player view: what they can see through fog, and their **Recent Activity** event feed.
 - Server-sent events for live updates while a tab is open, with polling as a fallback.
 - Backups of the SQLite file.
 
@@ -134,7 +134,7 @@ Each phase ends with something you can open, run or test. Tasks and their status
 ### Phase 4: The HUD and the first playable loop
 
 - Top bar: resources and the season race.
-- "While you were away" feed.
+- **Recent Activity** feed.
 - District panel: production, warehouse, buildings, crews and carriers, stance.
 - Order confirm card with a carrier picker and odds.
 - Active orders timeline.
@@ -153,7 +153,8 @@ Each phase ends with something you can open, run or test. Tasks and their status
 
 ### Phase 7: Milestone 2 mechanics
 
-- Raids and escorts (task 71, sim, contracts and bots done; `RULES_VERSION` 2). Then the raids UI (72), contracts board (73), Runner carrier (74), Watchtower and Garage (75) and a Hunter bot (76). Planned next: a supply-and-demand economy (79 to 82), see [economy-plan.md](economy-plan.md). Rows are in the tracker.
+- Implemented raids, escorts, contracts, Runner, Watchtower, Garage, Hunter and ambush clearing. The [economy stages](economy-plan.md) cover prices, shortages, fuel and upkeep.
+- Subsequent local work added crew kits, specialist carriers, standby relief, bot personalities and arrivals, hub pickups and expanded panels. See [the tracker](tracker.md) for task details and playtest results.
 
 ### Phase 6: Test season and deploy
 
@@ -166,42 +167,29 @@ Local development and playtesting continue. FlyWP deployment and the domain deci
 
 **Done when:** the owner plays a real season from any device.
 
-### After milestone 1
+### Later design ideas
 
-These are milestones 2 and 3 in the design doc:
-
-- raids and escorts;
-- Runner carrier;
-- Garage fleet shop: Lockbox for valuable loads and Mule for repeat freight, tested locally before any wider rollout;
-- local controls audit: make the visible action match the order actually sent, keep order forms accessible on phones, explain blocked logistics, and expose the existing Recruit order;
-- contracts;
-- Watchtower and Garage;
-- animated replay;
-- push notifications;
-- fourth bot (Hunter);
-- carrier upgrades;
-- diplomacy;
-- later, clans and cartels.
+Animated replay, push notifications, diplomacy, clans and cartels remain design ideas. Review the local season results before selecting more balance work.
 
 ## Working method
 
 - Each task in the tracker is small enough for one agent run.
-- Agents run back-to-back, and each is checked before the next starts. The owner's hourly session structure still applies.
+- Follow the current session scope and check each task before starting the next.
 - Every task ends with:
   - `npm run check` green;
   - docs updated;
-  - for UI tasks, a screenshot at 2560×1440;
+  - for UI tasks, WebP captures at 2560×1440, 1920×1080 and phone width;
   - the tracker updated with the date and the commit.
 - Commits are small and conventional: `feat:`, `fix:`, `docs:`, `chore:`.
 
-## Open decisions
+## Decisions and open questions
 
 | #   | Question                                                                                                                                                                                                                            | Needed by       |
 | --- | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------- |
 | 1   | Domain or subdomain for the game                                                                                                                                                                                                    | Phase 6         |
 | 2   | Timer lengths (travel 15–90 min, captures 6–12 h, builds 1–8 h)                                                                                                                                                                     | Phase 1 tuning  |
-| 3   | Goods list: parts, power, data and supplies, plus credits                                                                                                                                                                           | Phase 1         |
-| 4   | Does trade volume count toward season score?                                                                                                                                                                                        | Phase 1 scoring |
+| 3   | Implemented: parts, power, data and supplies, plus credits.                                                                                                                                                                         | Phase 1         |
+| 4   | Implemented: territory, capped trade score and completed contracts.                                                                                                                                                                 | Phase 1 scoring |
 | 5   | Bot flavour: names, faces, voice                                                                                                                                                                                                    | Phase 5         |
-| 6   | Hono or Fastify. Default: Hono (smaller), unless a need for Fastify comes up                                                                                                                                                        | Phase 0         |
+| 6   | Implemented: Hono on Node.js with SQLite.                                                                                                                                                                                           | Phase 0         |
 | 7   | Balance after the first season run: settle order, tougher neutrals, trade score. **Decided and built (task 54)** by the owner's "fun first" direction; the owner can still review. See [balance-proposals.md](balance-proposals.md) | Phase 5 (bots)  |
