@@ -745,10 +745,14 @@ describe('OrderCard: automatic haul return', () => {
     expect(escort).toHaveProperty('checked', true);
     expect(document.activeElement).toBe(escort);
     expect(screen.getByTestId('escort-hint').textContent).toContain('1 escort selected');
+    fireEvent.click(screen.getByRole('checkbox', { name: /Crew 1.*Driver/ }));
+    fireEvent.click(screen.getByRole('button', { name: 'Add escort: Crew 1' }));
+    expect(screen.getByRole('checkbox', { name: /Crew 2.*Driver/ })).toBeTruthy();
+    expect(screen.getByRole('checkbox', { name: /Crew 1.*Escort/ })).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'HAUL' }));
     await waitFor(() =>
       expect(onConfirm).toHaveBeenCalledExactlyOnceWith(
-        expect.objectContaining({ type: 'haul', crewIds: ['c1', 'c2'], carrierId: 'v' }),
+        expect.objectContaining({ type: 'haul', crewIds: ['c2', 'c1'], carrierId: 'v' }),
       ),
     );
   });

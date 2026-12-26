@@ -278,7 +278,8 @@ export function OrderCard({
   // Until the player picks, the first ready crew is chosen so a new player can confirm at once.
   const initialCrew = crews.find((crew) => crew.id === draft.initialCrewId) ?? crews[0];
   const crewIds = picked ?? (initialCrew ? [initialCrew.id] : []);
-  const chosenCrews = crews.filter((c) => crewIds.includes(c.id));
+  // The first crew drives. Adding an escort earlier in the roster must keep that driver.
+  const chosenCrews = crewIds.flatMap((id) => crews.find((crew) => crew.id === id) ?? []);
   const breachBonus = draft.kind === 'siege' ? breachBonusPercent(chosenCrews, true) : 0;
   const kind = carrierKindOf(view, carrierId);
   const carrierWear = wearInfo({ wear: carrierId ? view.carriers[carrierId]?.wear : 0 });
