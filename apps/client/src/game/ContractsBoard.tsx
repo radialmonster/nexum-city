@@ -32,7 +32,7 @@ export interface ContractsBoardProps {
   }) => Promise<boolean>;
   readonly onTake: (contractId: string) => Promise<boolean>;
   readonly onCancel: (contractId: string) => Promise<boolean>;
-  /** Opens the haul card prefilled for a contract you took. */
+  /** Opens a full dispatch quote for an offer, or a haul for a job you already took. */
   readonly onDeliver: (contract: ContractView) => void;
 }
 
@@ -93,8 +93,8 @@ export function ContractsBoard({
   return (
     <div className={styles['stack']} data-testid="contracts-board">
       <p className={styles['hint']}>
-        Jobs to bring goods to this hub. Take one, haul the goods here before the deadline and get
-        paid. A deposit comes back when you finish, and is lost if you are late.
+        Plan a full delivery to accept and haul in one order. Or take a job now and send the goods
+        in separate loads. Any deposit comes back when you finish on time.
       </p>
       <ul className={styles['list']} aria-label="Open contracts">
         {board.length === 0 && <li className={styles['none']}>No jobs posted here right now.</li>}
@@ -141,6 +141,12 @@ export function ContractsBoard({
                     {blocker !== null && <small>{blocker}</small>}
                     <Button
                       variant="primary"
+                      disabled={busy || blocker !== null}
+                      onClick={() => onDeliver(c)}
+                    >
+                      PLAN FULL DELIVERY
+                    </Button>
+                    <Button
                       disabled={busy || blocker !== null}
                       onClick={() => {
                         void run(() => onTake(c.id));

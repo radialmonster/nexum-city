@@ -1,5 +1,5 @@
-import { useState } from 'react';
-import { toUnits } from '@nexum/sim';
+import { useRef, useState } from 'react';
+import { balance, toUnits } from '@nexum/sim';
 import type {
   ContractView,
   GoodName,
@@ -10,6 +10,7 @@ import type {
 import { Button, Panel, Sparkline, Tabs } from '../ui';
 import { vars } from '../ui/util';
 import { ContractsBoard } from './ContractsBoard';
+import { HubCollection, type HubCollectionOrder } from './HubCollection';
 import { crewsAt, GOOD_KEYS, type CrewNames } from './derive';
 import { GOOD_TONE } from './DistrictPanel';
 import { costOf, saleVerdict, whyLine } from './economy';
@@ -47,6 +48,10 @@ export interface MarketPanelProps {
   readonly onClose: () => void;
   /** Opens a haul order that carries your stash from this hub to one of your districts. */
   readonly onHaulHome?: ((hub: string) => void) | undefined;
+  readonly deliveryWarehouse?: string | undefined;
+  readonly collectionWarehouse?: string | undefined;
+  readonly onFetchStock?: ((order: HubCollectionOrder) => Promise<boolean>) | undefined;
+  readonly onSendPickupCrew?: (() => void) | undefined;
   /** Crew names, for the contracts tab. */
   readonly names?: CrewNames | undefined;
   /** Sends a contract order; without it the contracts tab is hidden. */
@@ -60,6 +65,10 @@ export interface MarketPanelProps {
     ((hub: string, good: GoodName) => Promise<MarketHistoryResponse>) | undefined;
   /** Opens another hub's market (from the price board). */
   readonly onOpenHub?: ((hub: string, good: GoodName) => void) | undefined;
+  /** A saved order stays open behind this market visit. */
+  readonly returnToOrder?: boolean | undefined;
+  /** The origin of a saved order that needs fuel. */
+  readonly fuelOrigin?: string | undefined;
 }
 
 type ContractOrder =
@@ -105,20 +114,29 @@ export function MarketPanel({
   onCancel,
   onClose,
   onHaulHome,
+  deliveryWarehouse,
+  collectionWarehouse,
+  onFetchStock,
+  onSendPickupCrew,
   names,
   onContract,
   onDeliver,
   tab: initialTab,
   loadHistory,
   onOpenHub,
+  returnToOrder,
+  fuelOrigin,
 }: MarketPanelProps) {
   const [tab, setTab] = useState<'market' | 'prices' | 'contracts'>(initialTab ?? 'market');
   const [good, setGood] = useState<GoodName>(initial ?? 'parts');
   const [side, setSide] = useState<Side>('buy');
+  const [collecting, setCollecting] = useState(false);
+  const pickupButton = useRef<HTMLButtonElement>(null);
   const [price, setPrice] = useState('');
   const [qty, setQty] = useState('');
   const [busy, setBusy] = useState(false);
   const [shown, setShown] = useState(false);
+  const formVersion = useRef(0);
   const table = bookTable(view, hub, good);
   const fills = fillPrices(feed, hub, good);
   const mine = openOrders(view, hub);
@@ -126,38 +144,76 @@ export function MarketPanel({
   const hubName = view.districts[hub]?.name ?? hub;
   const empty = price.trim() === '' && qty.trim() === '';
   const stashed = GOOD_KEYS.reduce((n, g) => n + stashUnits(view, hub, g), 0);
+  const powerStashed = stashUnits(view, hub, 'power');
+  const closeLabel = returnToOrder ? 'BACK TO ORDER' : 'CLOSE';
+  const resetForm = () => {
+    formVersion.current += 1;
+    setPrice('');
+    setQty('');
+    setShown(false);
+  };
   const myCost = costOf(view, 'stash', hub, good);
   const sellPrice = check.ok && side === 'sell' ? check.priceCents : null;
   const verdict =
     sellPrice === null || !check.ok ? null : saleVerdict(myCost, sellPrice, check.qty);
   const crewHere = crewsAt(view, hub).some((c) => c.readyAtMs <= view.nowMs);
+  const crewArriving = Object.values(view.movements).some(
+    (movement) =>
+      movement.owner === view.playerId && movement.to === hub && movement.crewIds.length > 0,
+  );
 
   const submit = async () => {
     setShown(true);
     if (!check.ok) return;
+    const version = formVersion.current;
     setBusy(true);
     try {
-      if (
-        await onPlace({
-          type: 'market.place',
-          hub,
-          side,
-          good,
-          price: check.priceCents,
-          qty: check.qty,
-        })
-      ) {
-        setPrice('');
-        setQty('');
-        setShown(false);
-      }
+      const accepted = await onPlace({
+        type: 'market.place',
+        hub,
+        side,
+        good,
+        price: check.priceCents,
+        qty: check.qty,
+      });
+      if (accepted && version === formVersion.current) resetForm();
     } finally {
       setBusy(false);
     }
   };
 
+  if (collecting && onFetchStock) {
+    return (
+      <Panel title="Round-trip pickup" tag={hubName.toUpperCase()} className={styles['panel']}>
+        <HubCollection
+          view={view}
+          hub={hub}
+          warehouse={collectionWarehouse}
+          initialGood={good}
+          onSend={async (order) => {
+            const ok = await onFetchStock(order);
+            if (ok) onClose();
+            return ok;
+          }}
+          onBack={() => {
+            setCollecting(false);
+            requestAnimationFrame(() => pickupButton.current?.focus());
+          }}
+        />
+      </Panel>
+    );
+  }
+
   return (
     <Panel title="Market" tag={hubName.toUpperCase()} className={styles['panel']}>
+      {fuelOrigin && (
+        <p className={styles['fuel-note']}>
+          Power bought here stays at {hubName}.{' '}
+          {fuelOrigin === hub
+            ? 'Orders leaving this hub can use power from your stash here.'
+            : `Haul it to one of your warehouses before it can fuel your saved order. A crew on foot can carry up to ${String(balance.carriers.foot.cargo)} units without using fuel.`}
+        </p>
+      )}
       <Tabs
         label="Hub"
         value={tab}
@@ -182,7 +238,7 @@ export function MarketPanel({
             onDeliver={onDeliver ?? (() => undefined)}
           />
           <div className={styles['actions']}>
-            <Button onClick={onClose}>CLOSE</Button>
+            <Button onClick={onClose}>{closeLabel}</Button>
           </div>
         </div>
       )}
@@ -191,7 +247,11 @@ export function MarketPanel({
           label="Good"
           value={good}
           onChange={(id) => {
-            setGood(GOOD_KEYS.find((g) => g === id) ?? 'parts');
+            const next = GOOD_KEYS.find((g) => g === id) ?? 'parts';
+            if (next !== good) {
+              setGood(next);
+              resetForm();
+            }
           }}
           tabs={GOOD_KEYS.map((g) => ({ id: g, label: g.toUpperCase() }))}
         />
@@ -210,7 +270,7 @@ export function MarketPanel({
               }
             />
             <div className={styles['actions']}>
-              <Button onClick={onClose}>CLOSE</Button>
+              <Button onClick={onClose}>{closeLabel}</Button>
             </div>
           </>
         )}
@@ -259,9 +319,12 @@ export function MarketPanel({
             )}
           </p>
           <p className={styles['hint']}>
-            Goods you buy land in your stash at this hub. Haul them home to use them.
+            Goods you buy land in your stash at this hub.{' '}
+            {deliveryWarehouse
+              ? `Haul them to ${deliveryWarehouse} to use them there.`
+              : 'Haul them home to use them.'}
           </p>
-          {onHaulHome && stashed > 0 && (
+          {onHaulHome && (fuelOrigin ? powerStashed > 0 : stashed > 0) && (
             <div className={styles['actions']}>
               <Button
                 disabled={!crewHere}
@@ -269,11 +332,29 @@ export function MarketPanel({
                   onHaulHome(hub);
                 }}
               >
-                HAUL HOME
+                {fuelOrigin ? 'HAUL POWER HOME' : 'HAUL HOME'}
               </Button>
-              {!crewHere && <small>Park a ready crew at this hub first.</small>}
+              {!crewHere && (
+                <small>
+                  {crewArriving
+                    ? 'Your crew is on its way to this hub.'
+                    : 'Park a ready crew at this hub first.'}
+                </small>
+              )}
+              {!crewHere && !crewArriving && onSendPickupCrew && (
+                <Button onClick={onSendPickupCrew}>SEND CREW ON FOOT</Button>
+              )}
             </div>
           )}
+          {onFetchStock &&
+            !fuelOrigin &&
+            GOOD_KEYS.some((g) => Math.floor(stashUnits(view, hub, g)) > 0) && (
+              <div className={styles['actions']}>
+                <Button ref={pickupButton} onClick={() => setCollecting(true)}>
+                  Plan round-trip pickup
+                </Button>
+              </div>
+            )}
           <form
             className={styles['form']}
             onSubmit={(e) => {
@@ -285,7 +366,11 @@ export function MarketPanel({
               label="Side"
               value={side}
               onChange={(id) => {
-                setSide(id === 'sell' ? 'sell' : 'buy');
+                const next = id === 'sell' ? 'sell' : 'buy';
+                if (next !== side) {
+                  setSide(next);
+                  resetForm();
+                }
               }}
               tabs={[
                 { id: 'buy', label: 'BUY' },
@@ -299,6 +384,7 @@ export function MarketPanel({
                 placeholder="e.g. 1.50"
                 value={price}
                 onChange={(e) => {
+                  formVersion.current += 1;
                   setPrice(e.target.value);
                 }}
               />
@@ -310,6 +396,7 @@ export function MarketPanel({
                 placeholder="e.g. 10"
                 value={qty}
                 onChange={(e) => {
+                  formVersion.current += 1;
                   setQty(e.target.value);
                 }}
               />
@@ -335,9 +422,14 @@ export function MarketPanel({
             )}
             <p className={styles['hint']}>{ESCROW_LINE}</p>
             <div className={styles['actions']}>
-              <Button onClick={onClose}>CLOSE</Button>
-              <Button type="submit" variant="primary" disabled={busy || !check.ok}>
-                PLACE {side.toUpperCase()} ORDER
+              <Button onClick={onClose}>{closeLabel}</Button>
+              <Button
+                className={styles['submit']}
+                type="submit"
+                variant="primary"
+                disabled={busy || !check.ok}
+              >
+                {side.toUpperCase()} {good.toUpperCase()} AT {hubName.toUpperCase()}
               </Button>
             </div>
           </form>

@@ -1,7 +1,7 @@
 import type { FeedItem, PlayerView } from '@nexum/contracts';
 import { balance, buildDurationMs } from '@nexum/sim';
 import type { Faction } from '../ui/util';
-import { isOwn, rushed, streetEnds } from './derive';
+import { buildingLabel, carrierKindLabel, isOwn, rushed, streetEnds } from './derive';
 import { attackHoursLeft } from './odds';
 import { JOB_NAMES } from './streetJobs';
 
@@ -111,10 +111,30 @@ export function timelineEntries(
       job: 'JOB',
       return: 'RETURN',
     };
+    const plan = returning
+      ? 'RETURN'
+      : m.hubCollection
+        ? 'STASH PICKUP'
+        : m.recoveryCarrierId
+          ? 'PICKUP CREW'
+          : m.recoveryReturn
+            ? m.recoveryReturn === 'vehicle'
+              ? 'RECOVERED CARRIER'
+              : 'PICKUP CREW RETURN'
+            : m.fallbackLeg
+              ? 'BACKUP CLAIM'
+              : m.emptyReturn
+                ? 'EMPTY RETURN'
+                : m.kind === 'haul' && m.contractId
+                  ? 'CONTRACT HAUL'
+                  : (verb[m.kind] ?? 'MOVE');
+    const followUps = returning
+      ? ''
+      : `${m.sellOnArrival ? ' · SALE PLANNED' : ''}${m.returnHome ? ' · RETURN PLANNED' : ''}${m.hubCollection ? ` · COLLECT ${String(m.hubCollection.qty)} ${m.hubCollection.good} AND RETURN` : ''}${m.fallbackTarget ? ` · BACKUP ${name(m.fallbackTarget)}` : ''}${m.avoidAmbushes ? ' · CAUTIOUS ROUTE' : ''}`;
     out.push({
       id: m.id,
       kind: m.kind,
-      label: `${m.carrierKind} / ${String(crew)} crew`,
+      label: `${carrierKindLabel(m.carrierKind).toLowerCase()} / ${String(crew)} crew`,
       glyph: GLYPH[m.kind],
       faction:
         m.kind === 'siege' || m.kind === 'raid' || m.kind === 'ambush'
@@ -134,9 +154,9 @@ export function timelineEntries(
               ? `RAID ${streetEnds(name(m.raid.a), name(m.raid.b))}, ETA ${shortDuration(m.arriveMs - nowMs)}`
               : m.job && !returning
                 ? `JOB ${JOB_NAMES[m.job.kind].toUpperCase()}, ${m.kind === 'haul' ? 'to' : 'out to'} ${name(target)}  ETA ${shortDuration(m.arriveMs - nowMs)}`
-                : `${returning ? 'RETURN' : m.kind === 'haul' && m.contractId ? 'CONTRACT HAUL' : (verb[m.kind] ?? 'MOVE')} to ${name(target)}  ETA ${shortDuration(m.arriveMs - nowMs)}`,
+                : `${plan} to ${name(target)}  ETA ${shortDuration(m.arriveMs - nowMs)}${followUps}`,
       state: m.kind === 'siege' && !returning ? 'hot' : 'running',
-      recallId: returning ? null : m.id,
+      recallId: returning || m.job || m.kind === 'return' || m.fallbackLeg ? null : m.id,
       districtId: target,
     });
   }
@@ -157,7 +177,7 @@ export function timelineEntries(
         startMs: start,
         endMs: d.construction.completesAtMs,
         progress: frac(nowMs - start, total),
-        text: `BUILD ${d.construction.building} L${String(d.construction.level)}  ${shortDuration(d.construction.completesAtMs - nowMs)}`,
+        text: `BUILD ${buildingLabel(d.construction.building)} L${String(d.construction.level)}  ${shortDuration(d.construction.completesAtMs - nowMs)}`,
         state: 'running',
         recallId: null,
         districtId: d.id,
@@ -248,7 +268,7 @@ function siegeEntry(
   const elapsed = started === undefined ? 0 : nowMs - started;
   // No rate in the view: pace is progress over the time since the siege began.
   // Your own attack uses the order card's odds, so the two always agree; otherwise the observed pace.
-  const left = verb === 'ATTACK' ? attackHoursLeft(view, districtId, p) : null;
+  const left = verb === 'ATTACK' ? attackHoursLeft(view, districtId, p, nowMs) : null;
   const estimated =
     left !== null
       ? nowMs + left * 3_600_000

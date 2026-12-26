@@ -1,0 +1,29 @@
+.panel {
+  width: min(100%, var(--size-column));
+  max-height: 100%;
+  overflow-y: auto;
+}
+
+.stack,
+.list {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.list {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.list li {
+  padding-block: var(--space-sm);
+  border-bottom: var(--border-thin) solid var(--color-line);
+}
+
+.history {
+  display: inline-flex;
+  align-items: center;
+  min-height: var(--size-touch);
+  color: var(--color-accent);
+}

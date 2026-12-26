@@ -1,5 +1,6 @@
 import type { FeedItem, PlayerView } from '@nexum/contracts';
 import { crewName, type CrewNames } from './derive';
+import { goodsText } from './feed';
 
 export interface DossierDistrict {
   readonly id: string;
@@ -86,6 +87,7 @@ export function buildDossier(
     const { event } = item;
     if (!event.actors.includes(playerId) || !event.actors.includes(me)) continue;
     const where = event.districts[0] ?? null;
+    const place = name(where ?? undefined);
     const attacker = str(event.data, 'attacker');
     let text: string | null = null;
     switch (event.kind) {
@@ -112,8 +114,34 @@ export function buildDossier(
             : `Your siege of ${name(where ?? undefined)} ended without a capture.`;
         break;
       case 'trade.filled':
-        text = `You traded with them in ${name(where ?? undefined)}.`;
+        text = `You traded with them in ${place}.`;
         trades++;
+        break;
+      case 'raid.hit': {
+        const them = event.actors[0] === playerId;
+        const stolen = goodsText(event.data, 'stolen');
+        text = `${them ? 'They hit your convoy' : 'You hit their convoy'} near ${place}${stolen ? ` and took ${stolen}` : ''}.`;
+        if (them) hostile++;
+        else raided++;
+        break;
+      }
+      case 'raid.repelled':
+        if (event.actors[0] === playerId) {
+          text = `Your convoy repelled their ambush near ${place}.`;
+          hostile++;
+        } else {
+          text = `Their convoy repelled your ambush near ${place}.`;
+          raided++;
+        }
+        break;
+      case 'raid.evaded':
+        if (event.actors[0] === playerId) {
+          text = `Your Runner slipped past their ambush near ${place}.`;
+          hostile++;
+        } else {
+          text = `Their Runner slipped past your ambush near ${place}.`;
+          raided++;
+        }
         break;
       default:
         break;
@@ -126,7 +154,7 @@ export function buildDossier(
   const stance: Dossier['stance'] =
     hostile > 0 ? 'hostile' : raided > 0 ? 'raided' : trades > 0 ? 'trading' : 'unknown';
   const stanceText = {
-    hostile: 'They have attacked you. Expect more.',
+    hostile: 'They have attacked your districts or convoys.',
     raided: 'You have attacked them.',
     trading: 'You have traded, nothing worse.',
     unknown: 'No history with you yet.',

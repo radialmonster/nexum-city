@@ -10,6 +10,7 @@
 
 .head {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
   gap: var(--space-xl);
@@ -58,15 +59,101 @@
 
 .board li {
   display: grid;
-  grid-template-columns: 3em 1fr auto auto;
-  gap: var(--space-md);
+  grid-template-columns: max-content minmax(0, 1fr) max-content max-content;
+  gap: var(--space-2xs) var(--space-sm);
   align-items: baseline;
   padding: var(--space-2xs) var(--space-sm);
   border-left: var(--border-thick) solid var(--color-line);
 }
 
+.board li[data-me='true'] {
+  border-left-color: var(--color-accent);
+}
+
+.ranking-tabs {
+  flex-wrap: wrap;
+}
+
+.controls {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: var(--space-md);
+}
+
+.timetable {
+  padding-block-end: var(--space-sm);
+  border-bottom: var(--border-thin) solid var(--color-line);
+}
+
+.timetable summary {
+  min-height: var(--size-touch);
+  padding-block: var(--space-sm);
+  color: var(--color-accent);
+  cursor: pointer;
+}
+
+.timetable dl {
+  display: grid;
+  gap: var(--space-xs);
+  margin: var(--space-xs) 0 var(--space-sm);
+}
+
+.timetable dl div {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--space-sm);
+}
+
+.timetable dd {
+  margin: 0;
+}
+
 .rank {
   color: var(--color-accent);
+}
+
+.name {
+  overflow-wrap: anywhere;
+}
+
+.mix {
+  grid-column: 2 / -1;
+  color: var(--color-text-dim);
+  font-size: var(--font-size-xs);
+}
+
+.leaders {
+  display: grid;
+  gap: var(--space-sm);
+  padding-block-end: var(--space-md);
+  border-bottom: var(--border-thin) solid var(--color-line);
+}
+
+.leaders h3 {
+  margin: 0;
+  color: var(--color-text-dim);
+  font-size: var(--font-size-xs);
+  letter-spacing: var(--letter-spacing-widest);
+}
+
+.leaders dl {
+  display: grid;
+  gap: var(--space-xs);
+  margin: 0;
+}
+
+.leaders dl div {
+  display: grid;
+  grid-template-columns: minmax(max-content, 1fr) 3fr;
+  gap: var(--space-sm);
+}
+
+.leaders dd {
+  margin: 0;
+  overflow-wrap: anywhere;
 }
 
 .districts {
@@ -84,6 +171,6 @@
   color: var(--color-text-dim);
 }
 
-.stats b {
+.leaders b {
   color: var(--color-text-bright);
 }

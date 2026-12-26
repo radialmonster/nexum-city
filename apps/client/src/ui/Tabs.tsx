@@ -1,4 +1,4 @@
-import { useId, type KeyboardEvent, type ReactNode } from 'react';
+import { useId, useRef, type KeyboardEvent, type ReactNode } from 'react';
 import styles from './Tabs.module.css';
 import { cx } from './util';
 
@@ -18,12 +18,21 @@ export interface TabsProps {
 /** Underlined tab strip. Arrow keys move between tabs. */
 export function Tabs({ tabs, value, onChange, label, className }: TabsProps) {
   const base = useId();
+  const buttons = useRef(new Map<string, HTMLButtonElement>());
   const move = (e: KeyboardEvent, index: number) => {
     const delta = e.key === 'ArrowRight' ? 1 : e.key === 'ArrowLeft' ? -1 : 0;
-    if (delta === 0) return;
+    const next =
+      e.key === 'Home'
+        ? tabs[0]
+        : e.key === 'End'
+          ? tabs.at(-1)
+          : delta === 0
+            ? undefined
+            : tabs[(index + delta + tabs.length) % tabs.length];
+    if (!next) return;
     e.preventDefault();
-    const next = tabs[(index + delta + tabs.length) % tabs.length];
-    if (next !== undefined) onChange(next.id);
+    onChange(next.id);
+    buttons.current.get(next.id)?.focus();
   };
   return (
     <div className={cx(styles['tabs'], className)} role="tablist" aria-label={label}>
@@ -33,6 +42,10 @@ export function Tabs({ tabs, value, onChange, label, className }: TabsProps) {
           <button
             key={tab.id}
             id={`${base}-${tab.id}`}
+            ref={(button) => {
+              if (button) buttons.current.set(tab.id, button);
+              else buttons.current.delete(tab.id);
+            }}
             type="button"
             role="tab"
             aria-selected={selected}

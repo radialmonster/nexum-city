@@ -1,0 +1,29 @@
+.panel {
+  width: min(100%, var(--size-column));
+}
+
+.stack,
+.note {
+  display: grid;
+  gap: var(--space-md);
+}
+
+.tabs {
+  flex-wrap: wrap;
+}
+
+.note {
+  gap: var(--space-xs);
+  padding-block-end: var(--space-sm);
+  border-bottom: var(--border-thin) solid var(--color-line);
+}
+
+.note h3,
+.note p {
+  margin: 0;
+}
+
+.note h3 {
+  color: var(--color-text-bright);
+  font-size: var(--font-size-md);
+}

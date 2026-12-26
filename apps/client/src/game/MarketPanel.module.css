@@ -1,6 +1,8 @@
 .panel {
   width: min(100%, calc(var(--size-column) * 1.5));
   max-height: 100%;
+  overflow-y: auto;
+  overscroll-behavior: contain;
 }
 
 .stack {
@@ -88,6 +90,7 @@
 
 .form input {
   min-height: var(--size-control);
+  min-width: 0;
   padding: var(--space-xs) var(--space-md);
   font: inherit;
   font-family: var(--font-mono);
@@ -119,8 +122,21 @@
 
 .actions {
   display: flex;
+  flex-wrap: wrap;
   justify-content: flex-end;
   gap: var(--space-md);
+}
+
+.actions .submit {
+  white-space: normal;
+}
+
+.fuel-note {
+  margin: 0 0 var(--space-md);
+  padding: var(--space-sm) var(--space-md);
+  font-size: var(--font-size-sm);
+  color: var(--color-warn);
+  border: var(--border-thin) solid var(--color-warn);
 }
 
 .orders li {

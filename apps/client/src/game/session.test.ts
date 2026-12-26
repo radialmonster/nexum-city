@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { ApiError, type api } from './api';
 import { createSession, type SessionDeps } from './session';
 import { createStore } from './store';
-import { makeView } from './testing';
+import { feedItem, makeView } from './testing';
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -81,6 +81,7 @@ describe('session', () => {
     const before = vi.mocked(fake.me).mock.calls.length;
     expect(await session.placeOrder({ type: 'recall', movementId: 'm' })).toBe(true);
     expect(vi.mocked(fake.me).mock.calls.length).toBe(before + 1);
+    expect(fake.placeOrder).toHaveBeenCalledWith({ type: 'recall', movementId: 'm' }, 0);
   });
 
   it('turns a rejected order into a toast', async () => {
@@ -98,6 +99,40 @@ describe('session', () => {
     await session.start();
     session.stop();
     session.markSeen();
-    expect(saved.get('nexum.lastSeen.me')).toBe('1000000');
+    expect(saved.get('nexum.lastSeen.account.1')).toBe('1000000');
+  });
+
+  it('keeps the login but drops old-city drafts and activity on rollover', async () => {
+    const { session, store, fake } = setup();
+    await session.start();
+    session.markSeen();
+    store.dispatch({ type: 'feed', items: [feedItem(9, 'build.done')] });
+    store.dispatch({ type: 'fly', id: 'b' });
+    session.openDraft({ kind: 'build', districtId: 'a' });
+    const season = { ...me().view.season, startMs: 1_500_000 };
+    const next = {
+      ...me(),
+      playerId: 'next',
+      view: makeView({ playerId: 'next', nowMs: 1_505_000, season }),
+    };
+    vi.mocked(fake.me).mockResolvedValue(next);
+    vi.mocked(fake.feed).mockResolvedValue({
+      ok: true,
+      nowMs: 1_505_000,
+      cursor: 1510,
+      hasMore: false,
+      items: [feedItem(1510, 'player.joined'), feedItem(9, 'build.done')],
+    });
+    await session.refresh();
+    await Promise.resolve();
+    const state = store.getState();
+    expect(state.account).toEqual(next.account);
+    expect(state.view?.playerId).toBe('next');
+    expect(state.draft).toBeNull();
+    expect(state.selected).toBeNull();
+    expect(state.lastSeenMs).toBe(0);
+    expect(state.feed.map(({ seq }) => seq)).toEqual([1510]);
+    expect(fake.feed).toHaveBeenCalledWith({ since: season.startMs, limit: 200 });
+    session.stop();
   });
 });

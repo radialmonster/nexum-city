@@ -1,8 +1,8 @@
-import type { ButtonHTMLAttributes } from 'react';
+import type { ComponentPropsWithRef } from 'react';
 import styles from './Button.module.css';
 import { cx } from './util';
 
-export interface ButtonProps extends Omit<ButtonHTMLAttributes<HTMLButtonElement>, 'className'> {
+export interface ButtonProps extends Omit<ComponentPropsWithRef<'button'>, 'className'> {
   readonly variant?: 'primary' | 'ghost' | 'danger';
   readonly className?: string | undefined;
 }

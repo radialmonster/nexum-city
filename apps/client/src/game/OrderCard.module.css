@@ -26,6 +26,7 @@
 }
 
 .field select,
+.field .price,
 .cargo input {
   min-height: var(--size-control);
   padding: var(--space-xs) var(--space-md);
@@ -47,6 +48,13 @@
 
 .opt small {
   color: var(--color-text-dim);
+}
+
+.escorts {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-xs) var(--space-md);
 }
 
 .cargo {

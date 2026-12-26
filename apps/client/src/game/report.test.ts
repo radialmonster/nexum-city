@@ -115,4 +115,18 @@ describe('buildDossier', () => {
     const d = buildDossier(makeView(), [], 'ghost');
     expect(d).toMatchObject({ rank: null, stance: 'unknown', districts: [] });
   });
+
+  it('shows raids involving your crew and distinguishes who attacked', () => {
+    const feed = [
+      ev('raid.hit', 10, { stolen: { parts: 4 } }, ['rival', 'me']),
+      ev('raid.repelled', 20, {}, ['me', 'rival']),
+      ev('raid.evaded', 30, {}, ['rival', 'someone-else']),
+    ];
+    const dossier = buildDossier(makeView(), feed, 'rival');
+    expect(dossier.stance).toBe('hostile');
+    expect(dossier.interactions.map((entry) => entry.text)).toEqual([
+      'Their convoy repelled your ambush near Alpha Docks.',
+      'They hit your convoy near Alpha Docks and took 4 parts.',
+    ]);
+  });
 });

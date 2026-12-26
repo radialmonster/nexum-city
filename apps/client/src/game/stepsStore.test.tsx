@@ -1,6 +1,8 @@
 import { fireEvent, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 import { FirstSteps } from './FirstSteps';
+import { nearestOpenPlot } from './derive';
+import { makeView } from './testing';
 import {
   FIRST_STEPS_KEY,
   FRESH_STEPS,
@@ -62,6 +64,28 @@ describe('sticky steps', () => {
 });
 
 describe('FirstSteps', () => {
+  it('offers a direct action for unfinished steps with a named destination', () => {
+    const onGo = vi.fn();
+    render(
+      <FirstSteps
+        onDismiss={vi.fn()}
+        steps={[
+          {
+            id: 'settle',
+            label: 'Settle a frontier plot',
+            hint: 'Beta is open.',
+            done: false,
+            actionLabel: 'Find an open plot',
+            onGo,
+          },
+        ]}
+      />,
+    );
+    expect(screen.getByText('Beta is open.')).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: 'Find an open plot' }));
+    expect(onGo).toHaveBeenCalledOnce();
+  });
+
   it('lists the steps with progress and can be dismissed', () => {
     const onDismiss = vi.fn();
     render(
@@ -78,5 +102,19 @@ describe('FirstSteps', () => {
     expect(screen.getByText('Settle a frontier plot')).toBeTruthy();
     fireEvent.click(screen.getByRole('button', { name: 'HIDE THIS' }));
     expect(onDismiss).toHaveBeenCalled();
+  });
+});
+
+describe('settlement lead', () => {
+  it('skips disconnected and already claimed plots', () => {
+    const view = makeView();
+    const target = view.districts['b'];
+    if (target?.relation !== 'visible') throw new Error('Missing test frontier district');
+    target.owner = 'neutral';
+    target.open = true;
+    view.districts['unreachable'] = { ...target, id: 'unreachable' };
+    expect(nearestOpenPlot(view, 'a')?.id).toBe('b');
+    target.settling = { owner: 'rival', completesAtMs: view.nowMs + 1000 };
+    expect(nearestOpenPlot(view, 'a')).toBeNull();
   });
 });

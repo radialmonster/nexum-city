@@ -1,3 +1,7 @@
+.banner {
+  grid-area: banner;
+}
+
 .feed {
   display: flex;
   align-self: stretch;
@@ -32,7 +36,10 @@
   min-height: 0;
 }
 
-.map[hidden] {
+.map[hidden],
+.feed[hidden],
+.side[hidden],
+.dialog-content[hidden] {
   display: none;
 }
 
@@ -45,14 +52,45 @@
 }
 
 .modal {
-  position: absolute;
+  --dialog-width: calc(var(--size-column) * 2.5);
+
+  position: fixed;
   inset: 0;
   z-index: var(--z-modal);
   display: flex;
-  align-items: center;
+  align-items: safe center;
   justify-content: center;
   padding: var(--space-lg);
   overflow-y: auto;
+  overscroll-behavior: contain;
+  background: var(--color-overlay);
+}
+
+.modal:focus {
+  outline: none;
+}
+
+.modal[data-route-preview='true'] {
+  --dialog-width: calc(var(--size-column) * 1.35);
+
+  justify-content: flex-end;
+  background: transparent;
+}
+
+.dialog-content {
+  display: flex;
+  width: min(100%, var(--dialog-width));
+  height: 100%;
+  align-items: safe center;
+}
+
+.modal > section,
+.dialog-content > section {
+  width: min(100%, var(--dialog-width));
+  max-height: min(100%, calc(var(--size-column) * 2.5));
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--color-panel-solid);
 }
 
 .game {
@@ -71,7 +109,7 @@
   grid-template:
     'top' auto
     'banner' auto
-    'map' 1fr
+    'map' minmax(0, 1fr)
     'tabs' auto / 1fr;
 }
 
@@ -80,6 +118,10 @@
   grid-area: map;
   z-index: var(--z-hud);
   background: var(--color-panel-solid);
+}
+
+.game[data-compact='true'] > .feed > * {
+  flex: none;
 }
 
 .game[data-compact='true'] > .timeline {

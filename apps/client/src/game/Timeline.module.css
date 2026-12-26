@@ -59,7 +59,8 @@
 }
 
 /* Phone: the orders tab fills the screen instead. */
-.timeline.compact {
+.timeline.compact,
+.timeline.expanded {
   height: auto;
 }
 

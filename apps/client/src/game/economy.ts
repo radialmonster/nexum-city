@@ -2,8 +2,11 @@ import type { GoodName, MarketHistoryResponse, PlayerView } from '@nexum/contrac
 import {
   ATOMS_PER_UNIT,
   balance,
+  fuelFor,
   fuelUnitsFor,
+  haulFuelFor,
   shortestRoute,
+  toAtoms,
   toUnits,
   type CarrierKind,
 } from '@nexum/sim';
@@ -178,9 +181,15 @@ export interface FuelCheck {
   readonly enough: boolean;
 }
 
+interface ExtraFuelRoute {
+  readonly emptyReturn?: boolean;
+  readonly contingencyM?: number;
+}
+
 /**
  * Mirrors the sim's `no_fuel` rule: the start store plus your other warehouses must hold
- * the trip's power on top of any power you are carrying. A carrier on foot burns none.
+ * the trip's power on top of any power you are carrying. Foot trips and departures
+ * from outside your stores burn none. Rounding is for display, never affordability.
  */
 export function fuelCheck(
   view: PlayerView,
@@ -188,20 +197,26 @@ export function fuelCheck(
   kind: CarrierKind | 'foot',
   lengthM: number,
   cargoPower: number,
+  options: ExtraFuelRoute = {},
 ): FuelCheck {
-  if (kind === 'foot') return { units: 0, enough: true };
-  const units = fuelUnitsFor(kind, lengthM);
-  if (units <= 0) return { units: 0, enough: true };
-  // The start store, plus your other warehouses (stashes at other hubs do not count).
   const start = view.districts[from];
-  let held =
-    start?.relation === 'own'
-      ? toUnits(start.warehouse.power)
-      : toUnits(view.self.stash[from]?.power ?? 0);
-  for (const d of Object.values(view.districts)) {
-    if (d.relation === 'own' && d.id !== from) held += toUnits(d.warehouse.power);
+  if (kind === 'foot' || (start?.relation !== 'own' && start?.relation !== 'hub')) {
+    return { units: 0, enough: true };
   }
-  return { units, enough: held - cargoPower >= units };
+  const needed =
+    haulFuelFor(kind, lengthM, options.emptyReturn === true) +
+    fuelFor(kind, options.contingencyM ?? 0);
+  if (needed <= 0) return { units: 0, enough: true };
+  // The start store, plus your other warehouses (stashes at other hubs do not count).
+  let held =
+    start?.relation === 'own' ? start.warehouse.power : (view.self.stash[from]?.power ?? 0);
+  for (const d of Object.values(view.districts)) {
+    if (d.relation === 'own' && d.id !== from) held += d.warehouse.power;
+  }
+  return {
+    units: Math.ceil((needed * 100) / ATOMS_PER_UNIT) / 100,
+    enough: held - toAtoms(cargoPower) >= needed,
+  };
 }
 
 /** The hub whose street route from here is shortest, so "Buy power" can open the nearest market. */

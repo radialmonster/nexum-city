@@ -1,8 +1,9 @@
 import type { PlayerView } from '@nexum/contracts';
-import { balance, eta, toAtoms, type CarrierKind } from '@nexum/sim';
+import { balance, eta, toAtoms, travelMs, type CarrierKind } from '@nexum/sim';
 import { runnerCreditsAt, wearInfo, wearOfBest, wornRoute } from './wear';
-import { carriersAt, carrierLabel, formatEta, seatsFor } from './derive';
+import { carrierKindLabel, carriersAt, carrierLabel, formatEta, seatsFor } from './derive';
 import { unitsToSend, msLeft } from './contracts';
+import { LOCKBOX_THEFT_REDUCTION, MULE_FUEL_SAVING } from './fleet';
 
 const R = balance.runner;
 
@@ -10,7 +11,7 @@ const R = balance.runner;
 const TIGHT_SHARE = 0.4;
 
 /** Plain-language pitch for the buy button. */
-export const RUNNER_PITCH = `Fast (1.6× van) but carries only ${String(balance.carriers.runner.cargo)} and loses any fight. ${String(R.evadePercent)}% chance to slip past an ambush.`;
+export const RUNNER_PITCH = `Fast but carries only ${String(balance.carriers.runner.cargo)} and has low toughness. ${String(R.evadePercent)}% chance to slip past an ambush.`;
 
 export const ownedRunners = (view: PlayerView): number =>
   Object.values(view.carriers).filter((c) => c.owner === view.playerId && c.kind === 'runner')
@@ -52,6 +53,10 @@ const NOTES: Record<CarrierKind, string> = {
   van: 'slow, can be escorted',
   runner: `fast, ${String(R.evadePercent)}% dodge, no escort seat`,
   hauler: 'biggest load, slow, can be escorted',
+  lockbox: `${String(LOCKBOX_THEFT_REDUCTION)}% less cargo stolen on a successful raid, no extra escort seat`,
+  mule: `${String(MULE_FUEL_SAVING)}% less fuel than a Van, no extra escort seat`,
+  crewbus: 'three crew seats, slow with little cargo',
+  lookout: 'longer scout reports, small freight hold',
 };
 
 const speedVan = balance.carriers.van.speed;
@@ -62,6 +67,7 @@ export function compareCarriers(
   from: string,
   to: string,
   units: number,
+  lengthM?: number | null,
 ): CarrierOption[] {
   const kinds: CarrierKind[] = [];
   for (const c of carriersAt(view, from)) if (!kinds.includes(c.kind)) kinds.push(c.kind);
@@ -69,13 +75,17 @@ export function compareCarriers(
   return kinds.map((kind) => {
     const spec = balance.carriers[kind];
     const { wear, slowPercent } = wearInfo({ wear: wearOfBest(view, from, kind) });
-    const route = wornRoute(view, from, to, kind, wear);
-    const name = kind.charAt(0).toUpperCase() + kind.slice(1);
+    const etaMs =
+      lengthM === undefined
+        ? (wornRoute(view, from, to, kind, wear)?.durationMs ?? null)
+        : lengthM === null
+          ? null
+          : travelMs(lengthM, kind, wear);
     return {
       kind,
-      label: name,
+      label: carrierKindLabel(kind),
       speedX: Math.round((spec.speed / speedVan) * 10) / 10,
-      etaMs: route ? route.durationMs : null,
+      etaMs,
       cargo: spec.cargo,
       wear,
       slowPercent,

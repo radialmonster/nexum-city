@@ -4,15 +4,37 @@ import { Panel, Tag } from '../ui';
 import { api, ApiError } from './api';
 import { crewName } from './derive';
 import { formatUnits } from './feed';
+import { rankingPoints } from './standingsBreakdown';
 import styles from './HallOfFame.module.css';
 
 type Load = () => Promise<SeasonsResponse>;
 
 const day = (ms: number): string => new Date(ms).toISOString().slice(0, 10);
 
+type ArchiveStanding = SeasonSummary['standings'][number];
+const territory = (row: ArchiveStanding) => rankingPoints(row, 'territory');
+
+const specialties = [
+  { name: 'Territory', points: territory },
+  { name: 'Trade', points: (row: ArchiveStanding) => row.tradeScore },
+  { name: 'Contracts', points: (row: ArchiveStanding) => row.contractScore },
+] as const;
+
 function SeasonCard({ season }: { readonly season: SeasonSummary }) {
   const rows = [...season.standings].sort((a, b) => a.rank - b.rank);
-  const top = season.stats.topTraderId;
+  const leaders = specialties.flatMap(({ name, points }) => {
+    const highest = Math.max(0, ...rows.map(points));
+    if (highest <= 0) return [];
+    return [
+      {
+        name,
+        points: highest,
+        crews: rows
+          .filter((row) => points(row) === highest)
+          .map((row) => crewName(season.names, row.playerId)),
+      },
+    ];
+  });
   return (
     <Panel
       title={`Season ${String(season.number)}`}
@@ -23,6 +45,21 @@ function SeasonCard({ season }: { readonly season: SeasonSummary }) {
         {season.reason === 'rules_change' && (
           <Tag faction="rival">CLOSED EARLY FOR A RULES CHANGE</Tag>
         )}
+        {leaders.length > 0 && (
+          <section className={styles['leaders']} aria-label="Season specialty leaders">
+            <h3>SPECIALTY LEADERS</h3>
+            <dl>
+              {leaders.map((leader) => (
+                <div key={leader.name}>
+                  <dt>{leader.name}</dt>
+                  <dd>
+                    <b>{leader.crews.join(', ')}</b> · {formatUnits(leader.points)} pts
+                  </dd>
+                </div>
+              ))}
+            </dl>
+          </section>
+        )}
         <ol className={styles['board']} aria-label={`Season ${String(season.number)} standings`}>
           {rows.map((r) => (
             <li key={r.playerId}>
@@ -30,18 +67,16 @@ function SeasonCard({ season }: { readonly season: SeasonSummary }) {
               <span className={styles['name']}>{crewName(season.names, r.playerId)}</span>
               <span className={styles['districts']}>{r.districts} districts</span>
               <b className={styles['score']}>{formatUnits(r.score)} PTS</b>
+              <small className={styles['mix']}>
+                Territory {formatUnits(territory(r))} · Trade {formatUnits(r.tradeScore)} ·
+                Contracts {formatUnits(r.contractScore)}
+              </small>
             </li>
           ))}
         </ol>
         <p className={styles['stats']}>
-          {season.stats.players} crews held {season.stats.districtsHeld} districts.
-          {top !== null && (
-            <>
-              {' '}
-              Top trader: <b>{crewName(season.names, top)}</b> (
-              {formatUnits(season.stats.topTradeScore)} trade points).
-            </>
-          )}
+          {season.stats.players} crews held {season.stats.districtsHeld} districts. Total score adds
+          territory, trade and contract points.
         </p>
       </div>
     </Panel>

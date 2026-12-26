@@ -5,7 +5,7 @@ import { buyRunnerBlocker, compareCarriers, suggestRunner } from './runner';
 import { makeView } from './testing';
 
 const NOW = 1_000_000;
-const carrier = (id: string, kind: 'van' | 'runner') =>
+const carrier = (id: string, kind: 'van' | 'runner' | 'lockbox' | 'mule') =>
   ({ id, owner: 'me', kind, loc: { at: 'a' } }) as const;
 const contract = (over: Partial<ContractView> = {}): ContractView => ({
   id: 'k1',
@@ -77,6 +77,15 @@ describe('compareCarriers', () => {
     expect(runner).toMatchObject({ kind: 'runner', cargo: 16, tooSmall: true, speedX: 1.6 });
     expect((runner?.etaMs ?? 0) < (van?.etaMs ?? 0)).toBe(true);
     expect(runner?.note).toContain('35% dodge');
+  });
+
+  it('compares specialists with their own cargo limits and benefits', () => {
+    const view = makeView({ carriers: { l: carrier('l', 'lockbox'), m: carrier('m', 'mule') } });
+    const [lockbox, mule] = compareCarriers(view, 'a', 'b', 40);
+    expect(lockbox).toMatchObject({ kind: 'lockbox', cargo: 30, tooSmall: true, seats: 1 });
+    expect(lockbox?.note).toContain('50% less cargo stolen');
+    expect(mule).toMatchObject({ kind: 'mule', cargo: 65, tooSmall: false, seats: 1 });
+    expect(mule?.note).toContain('30% less fuel');
   });
 });
 

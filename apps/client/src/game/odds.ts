@@ -1,5 +1,6 @@
-import type { PlayerView } from '@nexum/contracts';
-import { balance } from '@nexum/sim';
+import type { DistrictView, PlayerView } from '@nexum/contracts';
+import { balance, breachBonusPercent } from '@nexum/sim';
+import { currentScoutIntel } from './scoutIntel';
 
 /** What the attackers bring and the best guess at what they face. */
 export interface SiegeOdds {
@@ -20,6 +21,8 @@ export interface SiegeOddsInput {
   readonly defenderCount?: number;
   readonly wallsLevel?: number;
   readonly pullback?: boolean;
+  /** Active Breach bonus from these crews when the target is known to have walls. */
+  readonly breachBonus?: number;
   /** The district's owner leads the season: the attack gets a bonus. */
   readonly leader?: boolean;
   /** An unowned plot: it holds the neutral guard (never worn down) instead of the militia. */
@@ -27,6 +30,12 @@ export interface SiegeOddsInput {
 }
 
 const PERCENT_SQUARED = 10_000;
+
+/** Visible crews belonging to the district's owner, without visiting or attacking crews. */
+export function seenDefenders(d: DistrictView): number {
+  if (d.relation !== 'visible' || d.owner === 'neutral' || d.owner === '') return 0;
+  return d.presence[d.owner] ?? 0;
+}
 
 /**
  * The sim's own siege rate (its `siegeDefence`, which needs full state, so the same sum is done
@@ -48,7 +57,7 @@ export function siegeOdds(input: SiegeOddsInput): SiegeOdds {
   const base = input.neutral === true ? s.neutralGuard : s.militia;
   const d = (garrison + base) * walls * stance;
   const edge = a + d === 0 ? 0 : a / (a + d);
-  const bonus = 100 + (input.leader === true ? s.leaderBonusPercent : 0);
+  const bonus = 100 + (input.leader === true ? s.leaderBonusPercent : 0) + (input.breachBonus ?? 0);
   const hoursToCapture = a > 0 ? (s.baseHoursToFill * (a + d) * 100) / (a * bonus) : Infinity;
   return { edge, hoursToCapture, estimated };
 }
@@ -62,21 +71,33 @@ export function attackHoursLeft(
   view: PlayerView,
   districtId: string,
   progress: number,
+  nowMs = view.nowMs,
 ): number | null {
   const d = view.districts[districtId];
   if (!d || d.relation === 'remembered') return null;
-  const attackers = Object.values(view.crews)
-    .filter((c) => c.owner === view.playerId && 'at' in c.loc && c.loc.at === districtId)
-    .map((c) => c.strength);
+  const crews = Object.values(view.crews).filter(
+    (c) => c.owner === view.playerId && 'at' in c.loc && c.loc.at === districtId,
+  );
+  const attackers = crews.map((c) => c.strength);
   if (attackers.length === 0) return null;
-  const defenderCount =
-    d.relation === 'visible' || d.relation === 'hub'
-      ? Object.values(d.presence).reduce((n, v) => n + v, 0)
-      : 0;
+  const defenderCount = seenDefenders(d);
   const owner = 'owner' in d ? d.owner : '';
   const leader = view.standings.find((s) => s.rank === 1)?.playerId === owner;
   const neutral = owner === 'neutral' || owner === '';
-  const { hoursToCapture } = siegeOdds({ attackers, defenderCount, leader, neutral });
+  const intel = currentScoutIntel(d, nowMs);
+  const { hoursToCapture } = siegeOdds({
+    attackers,
+    defenderCount,
+    leader,
+    neutral,
+    ...(intel
+      ? {
+          wallsLevel: intel.wallsLevel,
+          pullback: intel.stance === 'pullback',
+          breachBonus: breachBonusPercent(crews, !neutral && intel.wallsLevel > 0),
+        }
+      : {}),
+  });
   if (!Number.isFinite(hoursToCapture)) return null;
   return hoursToCapture * (1 - Math.min(1, Math.max(0, progress)));
 }

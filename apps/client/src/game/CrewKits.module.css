@@ -1,0 +1,60 @@
+.panel {
+  width: min(100%, var(--size-column));
+}
+
+.stack,
+.field,
+.offer,
+.offers,
+.confirm {
+  display: grid;
+  gap: var(--space-sm);
+}
+
+.field {
+  font-size: var(--font-size-xs);
+  color: var(--color-text-dim);
+  letter-spacing: var(--letter-spacing-wide);
+}
+
+.field select {
+  width: 100%;
+  min-height: var(--size-touch);
+  padding-inline: var(--space-sm);
+  font: inherit;
+  color: var(--color-text);
+  background-color: var(--color-surface);
+  border: var(--border-thin) solid var(--color-line);
+}
+
+.offers {
+  padding: 0;
+  margin: 0;
+  list-style: none;
+}
+
+.offer,
+.confirm {
+  padding: var(--space-sm);
+  border: var(--border-thin) solid var(--color-line);
+}
+
+.confirm {
+  border-color: var(--color-warn);
+}
+
+.copy {
+  margin: 0;
+  font-size: var(--font-size-sm);
+}
+
+.hint {
+  color: var(--color-text-dim);
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+  justify-content: flex-end;
+}

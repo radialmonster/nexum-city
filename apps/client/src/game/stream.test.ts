@@ -66,6 +66,24 @@ describe('startStream', () => {
     stop();
   });
 
+  it('reports a good poll even with no activity', async () => {
+    const onPoll = vi.fn();
+    const onItems = vi.fn();
+    const stop = startStream({
+      fetchFeed: async () => [],
+      cursor: () => 0,
+      onItems,
+      onTick: vi.fn(),
+      onPoll,
+      onLink: vi.fn(),
+      pollMs: 1000,
+    });
+    await vi.advanceTimersByTimeAsync(1100);
+    expect(onPoll).toHaveBeenCalledTimes(2);
+    expect(onItems).not.toHaveBeenCalled();
+    stop();
+  });
+
   it('falls back to polling on error, then tries the stream again', async () => {
     const sources: FakeSource[] = [];
     const { calls, stop } = setup(() => {
@@ -74,6 +92,10 @@ describe('startStream', () => {
       return s;
     });
     sources[0]?.onerror?.(new Event('error'));
+    sources[0]?.emit('game', feedItem(3, 'arrived'));
+    sources[0]?.emit('tick', { nowMs: 42 });
+    expect(calls.items).not.toContain(3);
+    expect(calls.ticks).not.toContain(42);
     expect(sources[0]?.closed).toBe(true);
     expect(calls.links).toEqual(['polling']);
     await vi.advanceTimersByTimeAsync(5100);

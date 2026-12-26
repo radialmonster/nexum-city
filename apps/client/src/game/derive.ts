@@ -1,5 +1,12 @@
 import type { DistrictView, PlayerView } from '@nexum/contracts';
-import { balance, toUnits, type CarrierKind } from '@nexum/sim';
+import {
+  balance,
+  DISTRICT_KINDS,
+  mainGood,
+  shortestRoute,
+  toUnits,
+  type CarrierKind,
+} from '@nexum/sim';
 
 export type OwnDistrict = Extract<DistrictView, { relation: 'own' }>;
 export interface Goods {
@@ -17,6 +24,24 @@ export const isOwn = (d: DistrictView | undefined): d is OwnDistrict => d?.relat
 
 export function ownDistricts(view: PlayerView): OwnDistrict[] {
   return Object.values(view.districts).filter(isOwn);
+}
+
+/** A reachable frontier plot that still accepts a settlement, ranked by street distance. */
+export function nearestOpenPlot(view: PlayerView, origin: string): DistrictView | null {
+  let best: { plot: DistrictView; metres: number } | null = null;
+  for (const plot of Object.values(view.districts)) {
+    if (!('open' in plot) || !plot.open || plot.settling || plot.owner !== 'neutral') continue;
+    const route = shortestRoute(view.graph, origin, plot.id);
+    if (!route) continue;
+    if (
+      !best ||
+      route.lengthM < best.metres ||
+      (route.lengthM === best.metres && plot.id < best.plot.id)
+    ) {
+      best = { plot, metres: route.lengthM };
+    }
+  }
+  return best?.plot ?? null;
 }
 
 /** Goods sitting in all your district warehouses, in whole units. */
@@ -50,13 +75,11 @@ export function productionPerHour(d: OwnDistrict): number {
 }
 
 /** The good a district kind makes. */
-export const KIND_GOOD: Readonly<Record<string, keyof Goods | undefined>> = {
-  docks: 'supplies',
-  grid: 'power',
-  archive: 'data',
-  farms: 'supplies',
-  stacks: 'parts',
-};
+export function warehouseGood(kind: OwnDistrict['kind']): keyof Goods | undefined {
+  const currentKind = DISTRICT_KINDS.find((known) => known === kind);
+  const good = currentKind ? mainGood(currentKind) : null;
+  return good === 'credits' || good === null ? undefined : good;
+}
 
 export interface Race {
   readonly rank: number;
@@ -137,16 +160,27 @@ export function crewsAt(view: PlayerView, nodeId: string) {
   );
 }
 
-const idNumber = (id: string): number => Number(/d+/.exec(id)?.[0] ?? Number.MAX_SAFE_INTEGER);
+const idNumber = (id: string): number => Number(/\d+$/.exec(id)?.[0] ?? Number.MAX_SAFE_INTEGER);
+
+/** Owned crews in the same order as their player-facing numbers. */
+export function ownCrews(view: PlayerView) {
+  return Object.values(view.crews)
+    .filter((crew) => crew.owner === view.playerId)
+    .sort((a, b) => idNumber(a.id) - idNumber(b.id) || a.id.localeCompare(b.id));
+}
 
 /** Your crew's player-facing label: "Crew 2", numbered by id order among your own crews. */
 export function crewLabel(view: PlayerView, id: string): string {
-  const mine = Object.values(view.crews)
-    .filter((c) => c.owner === view.playerId)
-    .map((c) => c.id)
-    .sort((a, b) => idNumber(a) - idNumber(b) || a.localeCompare(b));
-  const i = mine.indexOf(id);
+  const i = ownCrews(view).findIndex((crew) => crew.id === id);
   return i < 0 ? 'Crew' : `Crew ${String(i + 1)}`;
+}
+
+export function carrierKindLabel(kind: string): string {
+  return kind === 'crewbus' ? 'Crew Bus' : kind.charAt(0).toUpperCase() + kind.slice(1);
+}
+
+export function buildingLabel(kind: string): string {
+  return kind === 'quarters' ? 'Crew Quarters' : kind.charAt(0).toUpperCase() + kind.slice(1);
 }
 
 /** Your carrier's label: "Van 1", numbered by id order among your carriers of that kind. */
@@ -157,7 +191,7 @@ export function carrierLabel(view: PlayerView, id: string): string {
     .filter((x) => x.owner === view.playerId && x.kind === c.kind)
     .map((x) => x.id)
     .sort((a, b) => idNumber(a) - idNumber(b) || a.localeCompare(b));
-  return `${c.kind.charAt(0).toUpperCase()}${c.kind.slice(1)} ${String(same.indexOf(id) + 1)}`;
+  return `${carrierKindLabel(c.kind)} ${String(same.indexOf(id) + 1)}`;
 }
 
 export function carriersAt(view: PlayerView, nodeId: string) {
@@ -254,7 +288,7 @@ export function empireSummary(view: PlayerView): EmpireSummary {
   const own = ownDistricts(view);
   const perHour: Goods = { parts: 0, power: 0, data: 0, supplies: 0 };
   for (const d of own) {
-    const good = KIND_GOOD[d.kind];
+    const good = warehouseGood(d.kind);
     if (good) perHour[good] += productionPerHour(d);
   }
   const mine = <T extends { owner: string }>(xs: Record<string, T>): number =>

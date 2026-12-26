@@ -73,6 +73,9 @@ describe('clampMenu', () => {
 
 describe('orderMenu', () => {
   const home = { mine: true, isHub: false, remembered: false };
+  it('keeps a single crew move action for owned districts', () => {
+    expect(orderMenu(home).map((i) => i.id)).toEqual(['move', 'haul', 'build', 'raid', 'close']);
+  });
   it('adds DETAILS before CLOSE only when asked (phone)', () => {
     expect(orderMenu(home).map((i) => i.id)).not.toContain('details');
     const ids = orderMenu({ ...home, details: true }).map((i) => i.id);

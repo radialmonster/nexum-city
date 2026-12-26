@@ -31,6 +31,9 @@ const withStock = (units: number, overflowing: boolean) => {
     warehouse: { ...a.warehouse, supplies: units * ATOMS_PER_UNIT },
   };
   v.districts['h'] = hub;
+  v.graph.nodes['h'] = { id: 'h', type: 'district', pos: hub.pos };
+  v.graph.hubs.push('h');
+  v.graph.edges.push({ a: 'a', b: 'h', lengthM: 1400 });
   return v;
 };
 
@@ -62,6 +65,34 @@ describe('warehouse full helpers', () => {
     delete v.districts['h'];
     const a = v.districts['a'];
     if (!isOwn(a)) throw new Error('own');
+    expect(surplusHaulDraft(v, a)).toBeNull();
+  });
+
+  it('uses the authoritative Docks parts and Stacks supplies even when a bigger stock is present', () => {
+    const v = withStock(60, true);
+    const a = v.districts['a'];
+    if (!isOwn(a)) throw new Error('own');
+    a.warehouse.parts = 20 * ATOMS_PER_UNIT;
+    expect(surplusHaulDraft(v, a)?.cargo).toEqual({ parts: 5 });
+    a.kind = 'stacks';
+    a.warehouse.parts = 80 * ATOMS_PER_UNIT;
+    expect(surplusHaulDraft(v, a)?.cargo).toEqual({ supplies: 5 });
+  });
+
+  it('picks a valid carrier and leaves fuel when hauling power', () => {
+    const v = withStock(0, true);
+    const a = v.districts['a'];
+    if (!isOwn(a)) throw new Error('own');
+    a.kind = 'grid';
+    a.warehouse.power = 20 * ATOMS_PER_UNIT;
+    v.carriers['v'] = { id: 'v', owner: 'me', kind: 'van', loc: { at: 'a' } };
+    v.districts['unreachable'] = { ...hub, id: 'unreachable', pos: a.pos };
+    expect(surplusHaulDraft(v, a)).toMatchObject({
+      districtId: 'h',
+      initialCarrierId: 'v',
+      cargo: { power: 19 },
+    });
+    v.crews = {};
     expect(surplusHaulDraft(v, a)).toBeNull();
   });
 });

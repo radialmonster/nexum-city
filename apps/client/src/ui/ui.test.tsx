@@ -158,12 +158,19 @@ describe('UI kit smoke tests', () => {
         tabs={[
           { id: 'sell', label: 'SELL' },
           { id: 'buy', label: 'BUY' },
+          { id: 'prices', label: 'PRICES' },
         ]}
       />,
     );
     expect(screen.getByRole('tab', { name: 'SELL' }).getAttribute('aria-selected')).toBe('true');
     fireEvent.keyDown(screen.getByRole('tab', { name: 'SELL' }), { key: 'ArrowRight' });
     expect(onChange).toHaveBeenCalledWith('buy');
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'BUY' }));
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'ArrowRight' });
+    expect(onChange).toHaveBeenLastCalledWith('prices');
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'PRICES' }));
+    fireEvent.keyDown(document.activeElement as HTMLElement, { key: 'Home' });
+    expect(document.activeElement).toBe(screen.getByRole('tab', { name: 'SELL' }));
   });
 
   it('StanceSwitch toggles between hold and pull back', () => {

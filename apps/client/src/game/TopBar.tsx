@@ -17,7 +17,8 @@ export interface TopBarProps {
   readonly alerts: number;
   readonly link: 'off' | 'live' | 'polling';
   readonly onAlerts: () => void;
-  readonly onLogout: () => void;
+  readonly onAccount: () => void;
+  readonly onStandings?: (() => void) | undefined;
   /** Opens the market for a good; the chips become buttons when set. */
   readonly onMarket?: ((good: GoodName) => void) | undefined;
   /** Narrow screens: the bar shows only the logo, the race, credits, alerts and the clock. */
@@ -40,7 +41,8 @@ export function TopBar({
   alerts,
   link,
   onAlerts,
-  onLogout,
+  onAccount,
+  onStandings,
   onMarket,
   compact = false,
 }: TopBarProps) {
@@ -50,6 +52,36 @@ export function TopBar({
   const goods = warehouseTotals(view);
   const tax = charges(view);
   const sorted = [...race.shares].sort((a, b) => b.share - a.share);
+  const raceBody = (
+    <>
+      <span className={styles['racebar']} role="img" aria-label="Season race">
+        {sorted.map((s, i) => (
+          <i
+            key={s.id}
+            className={cx(s.me && styles['me'])}
+            style={vars({
+              '--k': factionColor(
+                s.me ? 'self' : (SEGMENT_ROLES[i % SEGMENT_ROLES.length] ?? 'rival'),
+              ),
+              '--share': Math.max(s.share, 0.01),
+            })}
+            title={s.me ? 'You' : crewName(names, s.id)}
+          />
+        ))}
+      </span>
+      <span className={styles['racecap']}>
+        <b className={styles['rank']}>#{race.rank}</b> OF {race.total} ·{' '}
+        <b>{formatUnits(race.points)}</b> PTS
+        {race.behind !== null && race.behind > 0 && <> · {formatUnits(race.behind)} BEHIND</>}
+        {onStandings && (
+          <>
+            {' '}
+            · <span className={styles['race-link']}>STANDINGS</span>
+          </>
+        )}
+      </span>
+    </>
+  );
   return (
     <header className={styles['top']} data-compact={compact}>
       <div className={styles['logo']}>
@@ -70,31 +102,24 @@ export function TopBar({
           className={cx(styles['season'], styles['finale'])}
         />
       )}
-      <div
-        className={styles['race']}
-        title="Share of the season score. Each segment is a player; yours is bright."
-      >
-        <div className={styles['racebar']} role="img" aria-label="Season race">
-          {sorted.map((s, i) => (
-            <i
-              key={s.id}
-              className={cx(s.me && styles['me'])}
-              style={vars({
-                '--k': factionColor(
-                  s.me ? 'self' : (SEGMENT_ROLES[i % SEGMENT_ROLES.length] ?? 'rival'),
-                ),
-                '--share': Math.max(s.share, 0.01),
-              })}
-              title={s.me ? 'You' : crewName(names, s.id)}
-            />
-          ))}
+      {onStandings ? (
+        <button
+          type="button"
+          className={cx(styles['race'], styles['race-button'])}
+          aria-label="Open city standings"
+          aria-haspopup="dialog"
+          onClick={onStandings}
+        >
+          {raceBody}
+        </button>
+      ) : (
+        <div
+          className={styles['race']}
+          title="Share of the season score. Each segment is a player; yours is bright."
+        >
+          {raceBody}
         </div>
-        <div className={styles['racecap']}>
-          <b className={styles['rank']}>#{race.rank}</b> OF {race.total} ·{' '}
-          <b>{formatUnits(race.points)}</b> PTS
-          {race.behind !== null && race.behind > 0 && <> · {formatUnits(race.behind)} BEHIND</>}
-        </div>
-      </div>
+      )}
       <div
         className={styles['res']}
         title={`Credits are global. Goods are the totals sitting in your district warehouses. ${taxNotice(view)}`}
@@ -149,6 +174,7 @@ export function TopBar({
         className={styles['alerts']}
         onClick={onAlerts}
         aria-label={`Alerts: ${String(alerts)}`}
+        aria-haspopup="dialog"
       >
         ! ALERTS {alerts > 0 ? alerts : ''}
       </Button>
@@ -161,7 +187,12 @@ export function TopBar({
           {link === 'live' ? 'LIVE' : link === 'polling' ? 'POLL' : 'OFFLINE'}
         </span>
       )}
-      <Button className={styles['user']} onClick={onLogout} title="Log out">
+      <Button
+        className={styles['user']}
+        onClick={onAccount}
+        aria-label={`Account for ${username}`}
+        aria-haspopup="dialog"
+      >
         {username}
       </Button>
     </header>

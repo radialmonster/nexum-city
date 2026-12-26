@@ -80,6 +80,7 @@ describe('store and clock', () => {
   it('runs the game clock from the view time', () => {
     const state = { view: makeView({ nowMs: 1000 }), viewAt: 500 };
     expect(gameNow(state, 800)).toBe(1300);
+    expect(gameNow(state, 800, 48)).toBe(15_400);
     expect(gameNow({ view: null, viewAt: 0 }, 800)).toBe(0);
   });
 });

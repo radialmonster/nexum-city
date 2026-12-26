@@ -7,9 +7,12 @@ afterEach(() => {
 });
 
 describe('App routing', () => {
-  it('renders the kit page at /kit', () => {
+  it('renders the kit page at /kit without opening a game session', async () => {
+    const fetch = vi.fn();
+    vi.stubGlobal('fetch', fetch);
     render(<App path="/kit" />);
-    expect(screen.getByText('UI KIT')).toBeTruthy();
+    expect(await screen.findByText('UI KIT')).toBeTruthy();
+    expect(fetch).not.toHaveBeenCalled();
   });
 
   it('shows the sign-in screen at / when there is no session', async () => {

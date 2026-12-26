@@ -1,6 +1,16 @@
 import type { ContractView, GoodName, PlayerView } from '@nexum/contracts';
-import { balance, toAtoms, toUnits } from '@nexum/sim';
-import { crewName, formatEta, formatHours, whoIs, type CrewNames } from './derive';
+import { balance, contractWindowMs, shortestRoute, toAtoms, toUnits, travelMs } from '@nexum/sim';
+import {
+  carriersAt,
+  crewName,
+  formatEta,
+  formatHours,
+  isOwn,
+  readyNodes,
+  whoIs,
+  type CrewNames,
+} from './derive';
+import { fuelCheck } from './economy';
 import { formatUnits } from './feed';
 
 const C = balance.contracts;
@@ -40,15 +50,19 @@ export const timeLeft = (c: ContractView, nowMs: number): string =>
   formatHours(msLeft(c, nowMs) / HOUR_MS);
 
 /**
- * A plain warning when the haul would land after the deadline of a contract you took,
+ * A plain warning when the haul would land at or after the deadline of a contract you took,
  * or null when it is on time (or the contract has no deadline for you yet).
  */
 export function lateWarning(c: ContractView, etaMs: number, nowMs: number): string | null {
-  if (c.status !== 'taken' || nowMs + etaMs <= c.dueMs) return null;
+  if (c.status !== 'taken' || nowMs + etaMs < c.dueMs) return null;
   const left = Math.max(0, c.dueMs - nowMs);
   const deposit = creditsOf(c.deposit);
+  const timing =
+    nowMs + etaMs === c.dueMs
+      ? 'The cargo would arrive at the deadline, but the contract expires first. '
+      : `Arrives ${formatEta(etaMs)}, but the contract is due in ${formatEta(left)}. `;
   return (
-    `Arrives ${formatEta(etaMs)}, but the contract is due in ${formatEta(left)}. ` +
+    timing +
     (deposit > 0
       ? "You'll be late and lose the deposit."
       : "You'll be late and the contract fails.")
@@ -157,31 +171,79 @@ export function checkPost(view: PlayerView, d: PostDraft): PostCheck {
 export function takeBlocker(view: PlayerView, c: ContractView): string | null {
   if (c.status !== 'open') return 'Already taken.';
   if (c.poster === view.playerId) return 'This is your own job.';
+  if (c.reservedFor && c.reservedFor !== view.playerId) return 'Reserved for another crew.';
   if (myTaken(view).length >= C.maxTaken) {
     return `You can hold ${String(C.maxTaken)} jobs at once.`;
   }
-  if (view.self.credits < depositFor(c.reward)) return 'Not enough credits for the deposit.';
+  if (!c.reservedFor && view.self.credits < depositFor(c.reward))
+    return 'Not enough credits for the deposit.';
   return null;
+}
+
+/** Exact dispatch window once an offer is accepted, including a starter's custom time. */
+export function offerWindow(c: ContractView): number {
+  return contractWindowMs(c);
+}
+
+/** Pick the quickest stocked trip that can carry the whole order before the new deadline. */
+export function readyContractDeparture(view: PlayerView, c: ContractView, nowMs: number) {
+  let best: { from: string; carrierId: string | null; durationMs: number } | null = null;
+  for (const from of readyNodes(view, nowMs)) {
+    if (from === c.hub) continue;
+    const source = view.districts[from];
+    const stock = isOwn(source)
+      ? source.warehouse
+      : source?.relation === 'hub'
+        ? view.self.stash[from]
+        : undefined;
+    if (!stock || stock[c.good] < toAtoms(c.qty)) continue;
+    const route = shortestRoute(view.graph, from, c.hub);
+    if (!route) continue;
+    for (const carrier of [null, ...carriersAt(view, from)]) {
+      const kind = carrier?.kind ?? 'foot';
+      const spec = balance.carriers[kind];
+      if (
+        spec.locked ||
+        c.qty > spec.cargo ||
+        !fuelCheck(view, from, kind, route.lengthM, c.good === 'power' ? c.qty : 0).enough
+      )
+        continue;
+      const durationMs = travelMs(route.lengthM, kind, carrier?.wear ?? 0);
+      if (durationMs < offerWindow(c) && (!best || durationMs < best.durationMs)) {
+        best = { from, carrierId: carrier?.id ?? null, durationMs };
+      }
+    }
+  }
+  return best;
 }
 
 /** Your vans already carrying goods for a contract: how many units and when the last arrives. */
 export function inTransit(
   view: PlayerView,
   c: ContractView,
+  arriveBeforeMs = Infinity,
 ): { readonly units: number; readonly arriveMs: number } | null {
   let units = 0;
   let arriveMs = 0;
   for (const m of Object.values(view.movements)) {
-    if (m.owner !== view.playerId || m.kind !== 'haul' || m.contractId !== c.id) continue;
+    if (
+      m.owner !== view.playerId ||
+      m.kind !== 'haul' ||
+      m.contractId !== c.id ||
+      m.recalledAtMs !== undefined ||
+      m.to !== c.hub ||
+      m.arriveMs >= arriveBeforeMs
+    )
+      continue;
     units += Math.floor(toUnits(m.cargo[c.good] ?? 0));
     arriveMs = Math.max(arriveMs, m.arriveMs);
   }
   return units > 0 ? { units, arriveMs } : null;
 }
 
-/** What is still owed and not yet on its way: the amount a new DELIVER should carry. */
+/** What is still owed and not yet on its way in time: the amount a new DELIVER should carry. */
 export function unitsToSend(view: PlayerView, c: ContractView): number {
-  return Math.max(0, remainingUnits(c) - (inTransit(view, c)?.units ?? 0));
+  return Math.max(0, remainingUnits(c) - (inTransit(view, c, c.dueMs || Infinity)?.units ?? 0));
 }
 
 /**

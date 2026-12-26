@@ -62,7 +62,7 @@ export function orderMenu(d: {
   readonly details?: boolean;
 }): readonly RadialItem[] {
   const kinds: MapOrderKind[] = d.mine
-    ? ['move', 'haul', 'reinforce', 'build', 'raid']
+    ? ['move', 'haul', 'build', 'raid']
     : d.isHub
       ? ['move', 'haul', 'raid']
       : d.open

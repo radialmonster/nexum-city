@@ -1,8 +1,8 @@
-import type { FeedItem, OrderBody } from '@nexum/contracts';
+import type { FeedItem, MeResponse, OrderBody, PlayerView } from '@nexum/contracts';
 import { api, ApiError, type Credentials } from './api';
 import { messageFor } from './messages';
 import { startStream, type EventSourceLike } from './stream';
-import type { GameStore, OrderDraft } from './store';
+import { sameCity, type GameStore, type OrderDraft } from './store';
 
 const VIEW_REFRESH_MS = 10_000;
 const FEED_WINDOW_MS = 48 * 3_600_000;
@@ -32,7 +32,7 @@ function defaults(): SessionDeps {
   };
 }
 
-const seenKey = (playerId: string) => `nexum.lastSeen.${playerId}`;
+const seenKey = (accountId: number) => `nexum.lastSeen.account.${String(accountId)}`;
 
 /** Events that change the world enough to reload the view at once. */
 const QUIET = new Set(['siege.progress', 'combat.round', 'score.tick']);
@@ -56,6 +56,7 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
   let stopStream: (() => void) | null = null;
   let timer: ReturnType<typeof setTimeout> | null = null;
   let lastRefresh = 0;
+  let refreshGeneration = 0;
   let toastId = 0;
 
   const toast: Session['toast'] = (tone, title, text) => {
@@ -66,22 +67,65 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
     });
   };
 
-  const readSeen = (playerId: string): number => {
+  const readSeen = (me: MeResponse): number => {
     try {
-      const raw = deps.storage?.getItem(seenKey(playerId));
+      const raw =
+        deps.storage?.getItem(seenKey(me.account.id)) ??
+        deps.storage?.getItem(`nexum.lastSeen.${me.playerId}`);
       const n = raw ? Number(raw) : 0;
-      return Number.isFinite(n) ? n : 0;
+      return Number.isFinite(n) && n >= me.view.season.startMs && n <= me.view.nowMs ? n : 0;
     } catch {
       return 0;
     }
   };
 
+  const readRecentFeed = async (view: PlayerView) => {
+    try {
+      const since = Math.max(0, view.season.startMs, view.nowMs - FEED_WINDOW_MS);
+      const feed = await deps.api.feed({ since, limit: 200 });
+      const current = store.getState().view;
+      if (current && sameCity(view, current)) store.dispatch({ type: 'feed', items: feed.items });
+    } catch {
+      /* the live stream will fill the feed */
+    }
+  };
+
   const refresh = async () => {
+    const generation = ++refreshGeneration;
     lastRefresh = deps.wallNow();
     try {
       const me = await deps.api.me();
-      store.dispatch({ type: 'view', view: me.view, at: deps.wallNow(), names: me.names });
+      if (generation !== refreshGeneration) return;
+      const state = store.getState();
+      if (state.account?.id !== me.account.id) {
+        store.dispatch({
+          type: 'session',
+          account: me.account,
+          view: me.view,
+          at: deps.wallNow(),
+          names: me.names,
+          botStyles: me.botStyles,
+          lastSeenMs: readSeen(me),
+        });
+        startLive();
+        void readRecentFeed(me.view);
+        return;
+      }
+      const changed = state.view !== null && !sameCity(state.view, me.view);
+      store.dispatch({
+        type: 'view',
+        view: me.view,
+        at: deps.wallNow(),
+        names: me.names,
+        botStyles: me.botStyles,
+        ...(changed ? { lastSeenMs: readSeen(me) } : {}),
+      });
+      if (changed) {
+        startLive();
+        void readRecentFeed(me.view);
+      }
     } catch (e) {
+      if (generation !== refreshGeneration) return;
       if (e instanceof ApiError && e.code === 'unauthorized') {
         stopLive();
         store.dispatch({ type: 'anon' });
@@ -112,8 +156,12 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
       onTick: () => {
         if (deps.wallNow() - lastRefresh >= VIEW_REFRESH_MS) scheduleRefresh(0);
       },
+      onPoll: () => {
+        if (deps.wallNow() - lastRefresh >= VIEW_REFRESH_MS) scheduleRefresh(0);
+      },
       onLink: (link) => {
         store.dispatch({ type: 'link', link });
+        if (link === 'polling' && deps.openStream) scheduleRefresh(0);
       },
     });
   };
@@ -134,17 +182,12 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
       account: me.account,
       view: me.view,
       names: me.names,
+      botStyles: me.botStyles,
       at,
-      lastSeenMs: readSeen(me.playerId),
+      lastSeenMs: readSeen(me),
     });
     lastRefresh = at;
-    try {
-      const since = Math.max(0, me.view.nowMs - FEED_WINDOW_MS);
-      const feed = await deps.api.feed({ since, limit: 200 });
-      store.dispatch({ type: 'feed', items: feed.items });
-    } catch {
-      /* the live stream will fill the feed */
-    }
+    await readRecentFeed(me.view);
     startLive();
   };
 
@@ -172,6 +215,7 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
     register: (c) => signIn(() => deps.api.register(c)),
     async logout() {
       this.markSeen();
+      refreshGeneration++;
       stopLive();
       try {
         await deps.api.logout();
@@ -183,12 +227,13 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
     refresh,
     async placeOrder(order) {
       try {
-        await deps.api.placeOrder(order);
+        await deps.api.placeOrder(order, store.getState().view?.season.startMs);
         await refresh();
         return true;
       } catch (e) {
         const code = e instanceof ApiError ? e.code : 'network';
         toast('warn', 'Order refused', messageFor(code));
+        if (code === 'season_changed') await refresh();
         return false;
       }
     },
@@ -196,15 +241,18 @@ export function createSession(store: GameStore, overrides: Partial<SessionDeps> 
       store.dispatch({ type: 'draft', draft });
     },
     markSeen() {
-      const { view } = store.getState();
-      if (!view) return;
+      const { view, account } = store.getState();
+      if (!view || !account) return;
       try {
-        deps.storage?.setItem(seenKey(view.playerId), String(view.nowMs));
+        deps.storage?.setItem(seenKey(account.id), String(view.nowMs));
       } catch {
         /* storage may be blocked */
       }
     },
     toast,
-    stop: stopLive,
+    stop() {
+      refreshGeneration++;
+      stopLive();
+    },
   };
 }

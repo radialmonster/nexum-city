@@ -1,5 +1,6 @@
 import type { CrewNames } from './derive';
-import type { FeedItem, PlayerView } from '@nexum/contracts';
+import type { BotStyle, FeedItem, PlayerView } from '@nexum/contracts';
+import type { BuildingType } from '@nexum/sim';
 import { useContext, useSyncExternalStore, createContext } from 'react';
 import type { Tone } from '../ui';
 import { chargeNotice, type ChargeNotice } from './economy';
@@ -25,8 +26,15 @@ export interface OrderDraft {
   readonly districtId: string;
   /** Pre-picks where the crews set out from (e.g. a hub, to haul its stash home). */
   readonly from?: string;
+  /** Optional dispatch choices for a prefilled draft. They can still be changed. */
+  readonly initialCrewId?: string;
+  readonly initialCarrierId?: string | null;
+  /** Pre-select a building when an unlock button opens construction. */
+  readonly initialBuilding?: BuildingType;
   /** A haul for a contract you took: tags the order and locks the cargo to the contract's good. */
   readonly contractId?: string;
+  /** Accept this open offer only when the full haul can be launched in the same order. */
+  readonly acceptContract?: true;
   /** A street job to take: the offer's id (the card then picks the crew and carrier). */
   readonly jobId?: string;
   /** Pre-filled cargo, in whole units by good. */
@@ -44,6 +52,7 @@ export interface GameState {
   readonly viewAt: number;
   /** Crew display names by player id, from the server. */
   readonly names: CrewNames;
+  readonly botStyles: Readonly<Record<string, BotStyle>>;
   /** Oldest first, deduplicated by `seq`. */
   readonly feed: readonly FeedItem[];
   readonly cursor: number;
@@ -65,6 +74,7 @@ export const initialState: GameState = {
   view: null,
   viewAt: 0,
   names: {},
+  botStyles: {},
   feed: [],
   cursor: 0,
   lastSeenMs: 0,
@@ -85,8 +95,16 @@ export type GameAction =
       at: number;
       lastSeenMs: number;
       names?: CrewNames;
+      botStyles?: Readonly<Record<string, BotStyle>> | undefined;
     }
-  | { type: 'view'; view: PlayerView; at: number; names?: CrewNames }
+  | {
+      type: 'view';
+      view: PlayerView;
+      at: number;
+      lastSeenMs?: number;
+      names?: CrewNames;
+      botStyles?: Readonly<Record<string, BotStyle>> | undefined;
+    }
   | { type: 'feed'; items: readonly FeedItem[] }
   | { type: 'link'; link: LinkState }
   | { type: 'toast'; toast: ToastMessage }
@@ -109,21 +127,45 @@ export function mergeFeed(
   return all.length > FEED_KEEP ? all.slice(all.length - FEED_KEEP) : all;
 }
 
+export function sameCity(a: PlayerView, b: PlayerView): boolean {
+  return a.season.startMs === b.season.startMs && a.playerId === b.playerId;
+}
+
 export function reduce(state: GameState, action: GameAction): GameState {
   switch (action.type) {
     case 'anon':
       return { ...initialState, status: 'anon' };
-    case 'session':
+    case 'session': {
+      const keep =
+        state.account?.id === action.account.id && state.view && sameCity(state.view, action.view);
       return {
-        ...state,
+        ...(keep ? state : initialState),
         status: 'ready',
         account: action.account,
         view: action.view,
         viewAt: action.at,
         lastSeenMs: action.lastSeenMs,
-        names: action.names ?? state.names,
+        names: action.names ?? (keep ? state.names : {}),
+        botStyles: action.botStyles ?? {},
       };
+    }
     case 'view': {
+      if (state.view !== null && !sameCity(state.view, action.view)) {
+        return {
+          ...state,
+          view: action.view,
+          viewAt: action.at,
+          names: action.names ?? {},
+          botStyles: action.botStyles ?? {},
+          feed: [],
+          cursor: 0,
+          lastSeenMs: action.lastSeenMs ?? 0,
+          selected: null,
+          flyTo: null,
+          draft: null,
+          charges: [],
+        };
+      }
       const notice = chargeNotice(state.view, action.view);
       const seen = notice !== null && state.charges.some((c) => c.atMs === notice.atMs);
       return {
@@ -131,11 +173,16 @@ export function reduce(state: GameState, action: GameAction): GameState {
         view: action.view,
         viewAt: action.at,
         names: action.names ?? state.names,
+        botStyles: action.botStyles ?? state.botStyles,
         ...(notice && !seen ? { charges: [...state.charges, notice].slice(-8) } : {}),
       };
     }
     case 'feed': {
-      const feed = mergeFeed(state.feed, action.items);
+      const start = state.view?.season.startMs ?? 0;
+      const feed = mergeFeed(
+        state.feed,
+        action.items.filter((item) => item.event.at >= start),
+      );
       if (feed === state.feed) return state;
       return { ...state, feed, cursor: Math.max(state.cursor, ...feed.map((f) => f.seq)) };
     }
@@ -201,6 +248,10 @@ export function useGame<T>(select: (s: GameState) => T): T {
 }
 
 /** The game clock: the view's time plus the wall time since it arrived. */
-export function gameNow(state: Pick<GameState, 'view' | 'viewAt'>, wallMs: number): number {
-  return state.view ? state.view.nowMs + Math.max(0, wallMs - state.viewAt) : 0;
+export function gameNow(
+  state: Pick<GameState, 'view' | 'viewAt'>,
+  wallMs: number,
+  rate = 1,
+): number {
+  return state.view ? state.view.nowMs + Math.max(0, wallMs - state.viewAt) * rate : 0;
 }

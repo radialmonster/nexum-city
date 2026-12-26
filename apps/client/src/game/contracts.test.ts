@@ -1,7 +1,14 @@
 import type { ContractView } from '@nexum/contracts';
-import { ATOMS_PER_UNIT, balance } from '@nexum/sim';
+import { ATOMS_PER_UNIT, balance, fuelFor, travelMs } from '@nexum/sim';
 import { describe, expect, it } from 'vitest';
-import { checkPost, contractSentence, lateWarning, remainingUnits, takeBlocker } from './contracts';
+import {
+  checkPost,
+  contractSentence,
+  lateWarning,
+  readyContractDeparture,
+  remainingUnits,
+  takeBlocker,
+} from './contracts';
 import { buildFeedEntries } from './feed';
 import { feedItem, makeView } from './testing';
 
@@ -55,6 +62,28 @@ describe('contract helpers', () => {
     expect(takeBlocker(view, contract({ poster: 'me' }))).toMatch(/own job/);
     expect(takeBlocker(view, contract({ status: 'taken', taker: 'x' }))).toMatch(/taken/);
     expect(takeBlocker(makeView(), contract())).toMatch(/deposit/);
+    expect(takeBlocker(makeView(), contract({ reservedFor: 'me' }))).toBeNull();
+    expect(takeBlocker(view, contract({ reservedFor: 'another' }))).toMatch(/reserved/i);
+  });
+
+  it('quotes a full power load only with separate fuel and strictly enough time', () => {
+    const view = makeView();
+    const origin = view.districts['a'];
+    const hub = view.districts['b'];
+    if (origin?.relation !== 'own' || hub?.relation !== 'visible') throw new Error('fixture');
+    view.districts['b'] = { ...hub, relation: 'hub', kind: 'hub' };
+    view.carriers['van'] = { id: 'van', owner: 'me', kind: 'van', loc: { at: 'a' } };
+    const offer = contract({ hub: 'b' });
+    origin.warehouse.power = cr(30) + fuelFor('van', 500) - 1;
+    expect(readyContractDeparture(view, offer, view.nowMs)).toBeNull();
+    origin.warehouse.power++;
+    expect(readyContractDeparture(view, offer, view.nowMs)).toMatchObject({
+      from: 'a',
+      carrierId: 'van',
+    });
+    expect(
+      readyContractDeparture(view, { ...offer, windowMs: travelMs(500, 'van') }, view.nowMs),
+    ).toBeNull();
   });
 
   it('checks a posting like the server does', () => {
@@ -121,7 +150,7 @@ describe('contract feed cards', () => {
 describe('in-transit deliveries', () => {
   it('counts only your own hauls for the contract and leaves the rest to send', async () => {
     const { inTransit, unitsToSend } = await import('./contracts');
-    const c = contract({ qty: 30, status: 'taken', taker: 'me' });
+    const c = contract({ qty: 30, status: 'taken', taker: 'me', dueMs: 6_000_000 });
     const none = makeView();
     expect(inTransit(none, c)).toBeNull();
     expect(unitsToSend(none, c)).toBe(30);
@@ -132,13 +161,28 @@ describe('in-transit deliveries', () => {
           kind: 'haul',
           owner: 'me',
           contractId: 'k1',
-          cargo: { power: cr(20) },
+          cargo: { parts: 0, power: cr(20), data: 0, supplies: 0 },
+          carrierId: null,
+          carrierKind: 'foot',
+          crewIds: ['c1'],
+          route: ['b', 'a'],
+          lengthM: 500,
+          from: 'b',
+          to: 'a',
+          departMs: 3_000_000,
           arriveMs: 5_000_000,
         },
-      } as never,
+      },
     });
     expect(inTransit(v, c)).toEqual({ units: 20, arriveMs: 5_000_000 });
     expect(unitsToSend(v, c)).toBe(10);
+    const first = v.movements['m1'];
+    if (!first) throw new Error('Missing haul fixture');
+    first.arriveMs = c.dueMs;
+    expect(inTransit(v, c)?.units).toBe(20);
+    expect(unitsToSend(v, c)).toBe(30);
+    first.recalledAtMs = 4_500_000;
+    expect(inTransit(v, c)).toBeNull();
   });
 });
 
@@ -159,10 +203,18 @@ describe('starter contract hook', () => {
           kind: 'haul',
           owner: 'me',
           contractId: 'k1',
-          cargo: { power: cr(5) },
+          cargo: { parts: 0, power: cr(5), data: 0, supplies: 0 },
+          carrierId: 'v',
+          carrierKind: 'van',
+          crewIds: ['c1'],
+          route: ['b', 'a'],
+          lengthM: 500,
+          from: 'b',
+          to: 'a',
+          departMs: 1_000_000,
           arriveMs: 1_000_000 + 12 * 60_000,
         },
-      } as never,
+      },
     });
     expect(starterHookCopy(v, c)).toContain('about 12 min');
   });
@@ -182,5 +234,8 @@ describe('lateWarning', () => {
   it('stays quiet when you will make it', () => {
     expect(lateWarning(taken(), 10 * 60_000, 0)).toBeNull();
     expect(lateWarning(contract(), 99 * 60_000, 0)).toBeNull();
+  });
+  it('treats reaching the hub at the exact deadline as too late', () => {
+    expect(lateWarning(taken(), 14 * 60_000, 0)).toContain('the contract expires first');
   });
 });

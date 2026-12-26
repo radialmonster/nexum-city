@@ -11,20 +11,34 @@ export interface TimelineProps {
   readonly onFly: (districtId: string) => void;
   /** Phone layout: the axis is hidden and each row's actions sit under it. */
   readonly compact?: boolean;
+  readonly onExpand?: ((trigger: HTMLButtonElement) => void) | undefined;
+  readonly onClose?: (() => void) | undefined;
 }
 
 const TICKS = [0, 1, 2, 3, 4] as const;
+export const ORDERS_TITLE = 'Active orders';
 
 /** The bottom band: one row per busy asset on a time axis from now to about four hours ahead. */
-export function Timeline({ view, feed, nowMs, onRecall, onFly, compact = false }: TimelineProps) {
+export function Timeline({
+  view,
+  feed,
+  nowMs,
+  onRecall,
+  onFly,
+  compact = false,
+  onExpand,
+  onClose,
+}: TimelineProps) {
   const rows = timelineRows(timelineEntries(view, feed, nowMs), nowMs);
   return (
     <Panel
-      title="Active orders"
+      title={ORDERS_TITLE}
+      onExpand={onExpand}
+      onClose={onClose}
       tag={rows.length === 0 ? 'NOTHING RUNNING' : `${String(rows.length)} RUNNING`}
-      className={
-        compact ? `${styles['timeline'] ?? ''} ${styles['compact'] ?? ''}` : styles['timeline']
-      }
+      className={[styles['timeline'], compact && styles['compact'], onClose && styles['expanded']]
+        .filter(Boolean)
+        .join(' ')}
     >
       <div className={`${styles['line'] ?? ''} ${styles['axis-line'] ?? ''}`} aria-hidden="true">
         <div className={styles['axis']}>

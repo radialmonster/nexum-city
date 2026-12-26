@@ -94,8 +94,11 @@ export const api = {
   me: (): Promise<MeResponse> => call('/me', meResponseSchema),
   seasons: (): Promise<SeasonsResponse> => call('/seasons', seasonsResponseSchema),
   standings: (): Promise<StandingsResponse> => call('/standings', standingsResponseSchema),
-  placeOrder: (order: OrderBody) =>
-    call('/orders', placeOrderResponseSchema, { method: 'POST', body: { order } }),
+  placeOrder: (order: OrderBody, seasonStartMs?: number) =>
+    call('/orders', placeOrderResponseSchema, {
+      method: 'POST',
+      body: { order, ...(seasonStartMs === undefined ? {} : { seasonStartMs }) },
+    }),
   eta: (from: string, to: string, carrier: string): Promise<EtaResponse> =>
     call(
       `/eta?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&carrier=${encodeURIComponent(carrier)}`,

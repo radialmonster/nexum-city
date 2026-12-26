@@ -1,13 +1,15 @@
 import type { PlayerView } from '@nexum/contracts';
-import { balance, toUnits } from '@nexum/sim';
+import { balance, shortestRoute, toUnits, travelMs } from '@nexum/sim';
 import {
   GOOD_KEYS,
-  KIND_GOOD,
+  warehouseGood,
   carriersAt,
+  crewsAt,
   productionPerHour,
   warehouseCapacity,
   type OwnDistrict,
 } from './derive';
+import { fuelCheck } from './economy';
 import type { OrderDraft } from './store';
 
 /** Hours until a warehouse that is filling hits its cap, or null when it is full, or nothing is made. */
@@ -20,13 +22,16 @@ export function fullInMs(d: OwnDistrict): number | null {
   return Math.ceil((room / rate) * 3_600_000);
 }
 
-/** The hub nearest to `d` on the map, or null when none is known. */
-export function nearestHub(view: PlayerView, d: OwnDistrict) {
+/** The hub nearest to `d` over reachable streets, or null when none is reachable. */
+function nearestReachableHub(view: PlayerView, d: OwnDistrict) {
   return (
     Object.values(view.districts)
-      .filter((h) => h.kind === 'hub')
-      .map((h) => ({ h, dist: Math.hypot(h.pos.x - d.pos.x, h.pos.y - d.pos.y) }))
-      .sort((a, b) => a.dist - b.dist)[0]?.h ?? null
+      .filter((h) => h.relation === 'hub')
+      .flatMap((hub) => {
+        const route = shortestRoute(view.graph, d.id, hub.id);
+        return route ? [{ hub, lengthM: route.lengthM }] : [];
+      })
+      .sort((a, b) => a.lengthM - b.lengthM || a.hub.id.localeCompare(b.hub.id))[0] ?? null
   );
 }
 
@@ -34,24 +39,46 @@ export function nearestHub(view: PlayerView, d: OwnDistrict) {
  * A haul order prefilled to sell a full warehouse's surplus at the nearest hub: the good the plot
  * makes (or its biggest stock), as much as its best carrier here can take.
  */
-export function surplusHaulDraft(view: PlayerView, d: OwnDistrict): OrderDraft | null {
-  const hub = nearestHub(view, d);
-  if (!hub) return null;
-  const made = KIND_GOOD[d.kind];
+export function surplusHaulDraft(
+  view: PlayerView,
+  d: OwnDistrict,
+  nowMs = view.nowMs,
+): OrderDraft | null {
+  const destination = nearestReachableHub(view, d);
+  if (!destination || !crewsAt(view, d.id).some((crew) => crew.readyAtMs <= nowMs)) return null;
+  const made = warehouseGood(d.kind);
   const stock = (g: (typeof GOOD_KEYS)[number]) => Math.floor(toUnits(d.warehouse[g]));
   const good =
     made && stock(made) > 0
       ? made
       : [...GOOD_KEYS].sort((a, b) => stock(b) - stock(a)).find((g) => stock(g) > 0);
   if (!good) return null;
-  const room = Math.max(
-    balance.carriers.foot.cargo,
-    ...carriersAt(view, d.id).map((c) => balance.carriers[c.kind].cargo),
-  );
+  const available = stock(good);
+  const options = [null, ...carriersAt(view, d.id)]
+    .flatMap((carrier) => {
+      const kind = carrier?.kind ?? 'foot';
+      if (balance.carriers[kind].locked) return [];
+      let qty = Math.min(available, balance.carriers[kind].cargo);
+      while (!fuelCheck(view, d.id, kind, destination.lengthM, good === 'power' ? qty : 0).enough) {
+        if (good !== 'power' || qty <= 1) return [];
+        qty -= 1;
+      }
+      return [
+        {
+          qty,
+          carrierId: carrier?.id ?? null,
+          durationMs: travelMs(destination.lengthM, kind, carrier?.wear ?? 0),
+        },
+      ];
+    })
+    .sort((a, b) => b.qty - a.qty || a.durationMs - b.durationMs);
+  const best = options[0];
+  if (!best || best.qty <= 0) return null;
   return {
     kind: 'haul',
-    districtId: hub.id,
+    districtId: destination.hub.id,
     from: d.id,
-    cargo: { [good]: Math.min(stock(good), room) },
+    initialCarrierId: best.carrierId,
+    cargo: { [good]: best.qty },
   };
 }

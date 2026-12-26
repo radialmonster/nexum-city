@@ -1,9 +1,19 @@
 import type { ContractView, DistrictView, PlayerView } from '@nexum/contracts';
-import { balance, toUnits } from '@nexum/sim';
+import {
+  balance,
+  buildingLevel,
+  bulwarkDefenceBonus,
+  recruitSuppliesAt,
+  toUnits,
+  type BuildingType,
+} from '@nexum/sim';
+import { useId, useState } from 'react';
 import { Bar, Button, Chip, Gauge, Panel, StanceSwitch, Tag, type Tone } from '../ui';
 import { cx } from '../ui/util';
 import {
   carrierLabel,
+  carrierKindLabel,
+  buildingLabel,
   carriersAt,
   crewLabel,
   crewsAt,
@@ -11,7 +21,7 @@ import {
   GOOD_KEYS,
   ownDistricts,
   isOwn,
-  KIND_GOOD,
+  warehouseGood,
   NEARLY_FULL,
   nearby,
   productionPerHour,
@@ -20,18 +30,21 @@ import {
   warehouseCapacity,
   type OwnDistrict,
 } from './derive';
-import { costOf, taxNotice } from './economy';
+import { costOf, nearestHub, taxNotice } from './economy';
 import { credits } from './market';
 import { crewName, empireSummary, formatEta, streetEnds, type CrewNames } from './derive';
 import { ambushesAt, clearUnderway } from './clearAmbush';
 import { formatUnits } from './feed';
+import { FleetShop, type BuyCarrier } from './FleetShop';
 import { JobsPanel } from './JobsPanel';
+import { kitName } from './kitName';
+import { planRelief } from './relief';
+import { currentScoutIntel, fortifications } from './scoutIntel';
 import { MyContracts } from './MyContracts';
 import type { JobOffer } from './streetJobs';
 import { fullInMs, surplusHaulDraft } from './surplus';
 import type { OrderDraft } from './store';
-import { buyRunnerBlocker, RUNNER_PITCH } from './runner';
-import { maxLevelFor, runnerCreditsAt } from './wear';
+import { maxLevelFor } from './wear';
 import { WearMeter } from './WearMeter';
 import styles from './DistrictPanel.module.css';
 
@@ -43,17 +56,25 @@ export const GOOD_TONE: Readonly<Record<(typeof GOOD_KEYS)[number], Tone>> = {
 };
 
 export interface DistrictPanelProps {
+  readonly onExpand?: ((trigger: HTMLButtonElement) => void) | undefined;
+  readonly onClose?: (() => void) | undefined;
   readonly view: PlayerView;
   readonly districtId: string | null;
   readonly names?: CrewNames | undefined;
   readonly nowMs: number;
   readonly onStance: (districtId: string, stance: 'hold' | 'pullback') => void;
-  readonly onBuild: (districtId: string) => void;
-  /** Buys a Runner at this district. */
-  readonly onBuyRunner?: ((districtId: string) => void) | undefined;
+  readonly onBuild: (districtId: string, building?: BuildingType) => void;
+  readonly onRecruit?: ((districtId: string) => Promise<boolean>) | undefined;
+  readonly onRelief?: ((draft: OrderDraft) => void) | undefined;
+  readonly onStandby?: ((districtId: string) => void) | undefined;
+  readonly onCrewKits?: ((districtId: string) => void) | undefined;
+  readonly onCrewRoster?: (() => void) | undefined;
+  readonly onFleetRoster?: (() => void) | undefined;
+  /** Buys a carrier at this district. */
+  readonly onBuyCarrier?: BuyCarrier | undefined;
   readonly onFly: (districtId: string) => void;
-  /** Opens the market for a hub district. */
-  readonly onMarket?: ((hubId: string) => void) | undefined;
+  /** Opens the market for a hub, optionally with a warehouse to haul purchases to. */
+  readonly onMarket?: ((hubId: string, deliveryTo?: string) => void) | undefined;
   /** Opens the dossier of a rival. */
   readonly onRival?: ((playerId: string) => void) | undefined;
   /** Opens the haul card for a contract you took. */
@@ -79,13 +100,21 @@ const relationLabel = (d: DistrictView, me: string): string => {
 
 /** The right column: the selected district, what is in it, and what you can do there. */
 export function DistrictPanel({
+  onExpand,
+  onClose,
   view,
   names = {},
   districtId,
   nowMs,
   onStance,
   onBuild,
-  onBuyRunner,
+  onRecruit,
+  onRelief,
+  onStandby,
+  onCrewKits,
+  onCrewRoster,
+  onFleetRoster,
+  onBuyCarrier,
   onFly,
   onMarket,
   onRival,
@@ -100,17 +129,24 @@ export function DistrictPanel({
   if (!d)
     return (
       <Empire
+        onExpand={onExpand}
+        onClose={onClose}
         view={view}
         nowMs={nowMs}
         onFly={onFly}
         onDeliver={onDeliver}
         onBoard={onBoard}
         onTakeJob={onTakeJob}
+        onCrewRoster={onCrewRoster}
+        onFleetRoster={onFleetRoster}
+        onMarket={onMarket}
       />
     );
   return (
     <Panel
       title={d.name}
+      onExpand={onExpand}
+      onClose={onClose}
       tag={`${d.kind.toUpperCase()} / ${relationLabel(d, view.playerId)}`}
       className={styles['panel']}
     >
@@ -121,9 +157,16 @@ export function DistrictPanel({
           nowMs={nowMs}
           onStance={onStance}
           onBuild={onBuild}
-          onBuyRunner={onBuyRunner}
+          onRecruit={onRecruit}
+          onRelief={onRelief}
+          onStandby={onStandby}
+          onCrewKits={onCrewKits}
+          onCrewRoster={onCrewRoster}
+          onFleetRoster={onFleetRoster}
+          onBuyCarrier={onBuyCarrier}
           onTakeJob={onTakeJob}
           onHaulSurplus={onHaulSurplus}
+          onMarket={onMarket}
         />
       ) : d.relation === 'remembered' ? (
         <p className={styles['empty']}>
@@ -141,6 +184,7 @@ export function DistrictPanel({
         <Seen
           d={d}
           me={view.playerId}
+          nowMs={nowMs}
           names={names}
           onMarket={onMarket}
           onRival={onRival}
@@ -172,26 +216,60 @@ function Own({
   nowMs,
   onStance,
   onBuild,
-  onBuyRunner,
+  onRecruit,
+  onRelief,
+  onStandby,
+  onCrewKits,
+  onCrewRoster,
+  onFleetRoster,
+  onBuyCarrier,
   onTakeJob,
   onHaulSurplus,
+  onMarket,
 }: Pick<
   DistrictPanelProps,
-  'view' | 'nowMs' | 'onStance' | 'onBuild' | 'onBuyRunner' | 'onTakeJob' | 'onHaulSurplus'
+  | 'view'
+  | 'nowMs'
+  | 'onStance'
+  | 'onBuild'
+  | 'onRecruit'
+  | 'onRelief'
+  | 'onStandby'
+  | 'onCrewKits'
+  | 'onCrewRoster'
+  | 'onFleetRoster'
+  | 'onBuyCarrier'
+  | 'onTakeJob'
+  | 'onHaulSurplus'
+  | 'onMarket'
 > & {
   d: OwnDistrict;
 }) {
   const crews = crewsAt(view, d.id);
+  const garrisonKitBonus = bulwarkDefenceBonus(
+    crews.filter((crew) => d.garrison.includes(crew.id)),
+    d.stance === 'hold',
+  );
   const carriers = carriersAt(view, d.id);
-  const runnerBlocker = onBuyRunner ? buyRunnerBlocker(view, d.id) : 'Not available here.';
+  const relief = onRelief && d.siege ? planRelief(view, d.id, nowMs) : null;
+  const reserve = view.self.reserve;
+  const reserveHere = reserve?.target === d.id;
+  const standby =
+    onStandby &&
+    (reserveHere ||
+      (!d.siege &&
+        Object.values(view.districts).some((other) => isOwn(other) && other.id !== d.id)));
   const cap = warehouseCapacity(d);
   const rate = productionPerHour(d);
-  const good = KIND_GOOD[d.kind];
+  const good = warehouseGood(d.kind);
   const maxed =
     d.buildings.length >= d.slots && d.buildings.every((b) => b.level >= maxLevelFor(b.type));
   const empty = Math.max(0, d.slots - d.buildings.length);
+  const quarters = buildingLevel(d, 'quarters');
   const fullEta = fullInMs(d);
-  const surplus = d.overflowing || storageFill(d) >= NEARLY_FULL ? surplusHaulDraft(view, d) : null;
+  const surplus =
+    d.overflowing || storageFill(d) >= NEARLY_FULL ? surplusHaulDraft(view, d, nowMs) : null;
+  const market = onMarket ? nearestHub(view, d.id) : null;
   return (
     <div className={styles['stack']}>
       <div className={styles['chips']}>
@@ -206,6 +284,33 @@ function Own({
         <div className={styles['block']}>
           <span className={styles['cap']}>CAPTURE BAR</span>
           <Bar value={d.siege.progress} faction="raider" segmented label="Capture progress" />
+          {onRelief &&
+            (relief ? (
+              <>
+                <Button onClick={() => onRelief(relief.draft)}>SEND RELIEF</Button>
+                <small className={styles['hint']}>
+                  Fastest available crew arrives in about {formatEta(relief.durationMs)}. Review it
+                  before sending.
+                </small>
+              </>
+            ) : (
+              <small className={styles['hint']}>
+                No crew is ready to send from a safe station.
+              </small>
+            ))}
+        </div>
+      )}
+      {standby && onStandby && (
+        <div className={styles['block']}>
+          <Button onClick={() => onStandby(d.id)}>
+            {reserveHere ? 'Manage standby relief' : 'Prepare standby relief'}
+          </Button>
+          {reserveHere && reserve && (
+            <small className={styles['hint']}>
+              {crewLabel(view, reserve.crewId)} is assigned to respond from{' '}
+              {view.districts[reserve.from]?.name ?? 'another district'} if a siege begins.
+            </small>
+          )}
         </div>
       )}
       <div className={styles['block']}>
@@ -242,6 +347,9 @@ function Own({
           HAUL SURPLUS TO A HUB
         </Button>
       )}
+      {market && onMarket && (
+        <Button onClick={() => onMarket(market, d.id)}>Open nearest market</Button>
+      )}
       <div className={styles['goods']}>
         {GOOD_KEYS.map((g) => (
           <Chip key={g} label={g.toUpperCase()} value={formatUnits(toUnits(d.warehouse[g]))} />
@@ -262,13 +370,13 @@ function Own({
         <ul className={styles['slots']}>
           {d.buildings.map((b) => (
             <li key={b.type} className={styles['slot']}>
-              <span>{b.type.toUpperCase()}</span>
+              <span>{buildingLabel(b.type).toUpperCase()}</span>
               <b>LV {b.level}</b>
             </li>
           ))}
           {d.construction && (
             <li className={cx(styles['slot'], styles['building'])}>
-              <span>{d.construction.building.toUpperCase()}</span>
+              <span>{buildingLabel(d.construction.building).toUpperCase()}</span>
               <b>
                 LV {d.construction.level} in{' '}
                 {formatEta(Math.max(0, d.construction.completesAtMs - nowMs))}
@@ -298,8 +406,20 @@ function Own({
           {crews.length > 0 &&
             ` (strength ${String(crews.reduce((n, c) => n + c.strength, 0))})`} / {carriers.length}{' '}
           carrier{carriers.length === 1 ? '' : 's'}
-          {carriers.length > 0 && `: ${carriers.map((c) => c.kind).join(', ')}`}
+          {carriers.length > 0 &&
+            `: ${carriers.map((c) => carrierKindLabel(c.kind).toLowerCase()).join(', ')}`}
         </span>
+        {crews.some((crew) => crew.kit) && (
+          <ul className={styles['wear-list']} aria-label="Equipped crew kits">
+            {crews.map(({ id, kit }) =>
+              kit ? (
+                <li key={id} className={styles['line']}>
+                  {crewLabel(view, id)} · {kitName(kit)}
+                </li>
+              ) : null,
+            )}
+          </ul>
+        )}
         {carriers.some((c) => (c.wear ?? 0) > 0) && (
           <ul className={styles['wear-list']} data-testid="carrier-wear">
             {carriers
@@ -320,19 +440,29 @@ function Own({
               +1 every {String(balance.raid.mendHours)} h while it rests.
             </small>
           ))}
-        <Button
-          disabled={runnerBlocker !== null}
-          onClick={() => {
-            onBuyRunner?.(d.id);
-          }}
-        >
-          BUY RUNNER - {runnerCreditsAt(d)} CR
-        </Button>
-        <small className={styles['hint']} data-testid="runner-pitch">
-          {RUNNER_PITCH}
-          {runnerBlocker ? ` ${runnerBlocker}` : ''}
-        </small>
+        {onRecruit && (
+          <RecruitCrew district={d} creditsHeld={view.self.credits} onRecruit={onRecruit} />
+        )}
+        {onRecruit &&
+          !d.construction &&
+          (quarters > 0 || empty > 0) &&
+          quarters < maxLevelFor('quarters') && (
+            <Button onClick={() => onBuild(d.id, 'quarters')}>
+              {quarters > 0
+                ? `Plan Crew Quarters Lv ${String(quarters + 1)}`
+                : 'Plan Crew Quarters'}
+            </Button>
+          )}
+        {onCrewRoster && <Button onClick={onCrewRoster}>Your crews</Button>}
+        {onCrewKits && <Button onClick={() => onCrewKits(d.id)}>CREW KITS</Button>}
       </div>
+      <FleetShop
+        district={d}
+        view={view}
+        onBuy={onBuyCarrier}
+        onPlanGarage={() => onBuild(d.id, 'garage')}
+        onRoster={onFleetRoster}
+      />
       <div className={styles['block']}>
         <span className={styles['cap']}>STANCE</span>
         <StanceSwitch
@@ -345,8 +475,61 @@ function Own({
           Pull back halves your defence here but loses fewer crews if it falls. It takes effect at
           once.
         </small>
+        {garrisonKitBonus > 0 && (
+          <small className={styles['hint']}>
+            Bulwark kits add {garrisonKitBonus} garrison strength before walls.
+          </small>
+        )}
       </div>
     </div>
+  );
+}
+
+function RecruitCrew({
+  district,
+  creditsHeld,
+  onRecruit,
+}: {
+  district: OwnDistrict;
+  creditsHeld: number;
+  onRecruit: (districtId: string) => Promise<boolean>;
+}) {
+  const hintId = useId();
+  const [busy, setBusy] = useState(false);
+  const { credits: price, readyMinutes } = balance.recruit;
+  const supplies = recruitSuppliesAt(district);
+  const quarters = buildingLevel(district, 'quarters');
+  const creditShort = Math.ceil(price - toUnits(creditsHeld));
+  const supplyShort = Math.ceil(supplies - toUnits(district.warehouse.supplies));
+  const canRecruit = creditShort <= 0 && supplyShort <= 0;
+
+  const recruit = async () => {
+    setBusy(true);
+    try {
+      await onRecruit(district.id);
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  return (
+    <>
+      <Button
+        disabled={busy || !canRecruit}
+        aria-describedby={hintId}
+        onClick={() => void recruit()}
+      >
+        {busy ? 'RECRUITING…' : `RECRUIT CREW · ${String(price)} CR`}
+      </Button>
+      <small className={styles['hint']} id={hintId}>
+        Uses {supplies} supplies from this district
+        {quarters > 0 ? ` with Crew Quarters Lv ${String(quarters)}` : ''}. Defends here immediately
+        {district.siege && ', and can take losses now'}. Usually ready to travel in {readyMinutes}{' '}
+        min.
+        {creditShort > 0 && ` Need ${String(creditShort)} more credits.`}
+        {supplyShort > 0 && ` Need ${String(supplyShort)} more supplies here.`}
+      </small>
+    </>
   );
 }
 
@@ -379,6 +562,7 @@ function RivalLink({
 function Seen({
   d,
   me,
+  nowMs,
   names,
   onMarket,
   onRival,
@@ -387,12 +571,14 @@ function Seen({
   names: CrewNames;
   d: Exclude<DistrictView, { relation: 'own' | 'remembered' }>;
   me: string;
+  nowMs: number;
   onMarket: DistrictPanelProps['onMarket'];
   onRival: DistrictPanelProps['onRival'];
   onSettle: DistrictPanelProps['onSettle'];
 }) {
   const presence = Object.entries(d.presence);
   const unclaimed = d.owner === '' || d.owner === 'neutral';
+  const intel = currentScoutIntel(d, nowMs);
   return (
     <div className={styles['stack']}>
       <div className={styles['chips']}>
@@ -443,6 +629,15 @@ function Seen({
           <Bar value={d.siege.progress} faction="raider" segmented label="Capture progress" />
         </div>
       )}
+      {intel && (
+        <div className={styles['block']}>
+          <span className={styles['cap']}>LIVE SCOUT INTEL</span>
+          <span className={styles['line']}>{fortifications(intel)}</span>
+          <small className={styles['hint']}>
+            Visible for {formatEta(intel.untilMs - nowMs)} more.
+          </small>
+        </div>
+      )}
       <div className={styles['block']}>
         <span className={styles['cap']}>SEEN HERE</span>
         {presence.length === 0 ? (
@@ -469,7 +664,11 @@ function Seen({
           </Button>
         )}
         {!unclaimed && (
-          <small className={styles['hint']}>Warehouse and buildings are hidden by fog.</small>
+          <small className={styles['hint']}>
+            {intel
+              ? 'Warehouse and other buildings are hidden by fog.'
+              : 'Warehouse and buildings are hidden by fog.'}
+          </small>
         )}
       </div>
     </div>
@@ -554,26 +753,57 @@ function Nearby({
 
 /** Nothing selected: what the whole empire adds up to, and a way to jump to each district. */
 function Empire({
+  onExpand,
+  onClose,
   view,
   nowMs,
   onFly,
   onDeliver,
   onBoard,
   onTakeJob,
-}: Pick<DistrictPanelProps, 'view' | 'nowMs' | 'onFly' | 'onDeliver' | 'onBoard' | 'onTakeJob'>) {
+  onCrewRoster,
+  onFleetRoster,
+  onMarket,
+}: Pick<
+  DistrictPanelProps,
+  | 'onExpand'
+  | 'onClose'
+  | 'view'
+  | 'nowMs'
+  | 'onFly'
+  | 'onDeliver'
+  | 'onBoard'
+  | 'onTakeJob'
+  | 'onCrewRoster'
+  | 'onFleetRoster'
+  | 'onMarket'
+>) {
   const e = empireSummary(view);
   const own = ownDistricts(view);
+  const firstWarehouse = own[0];
+  const market = onMarket && firstWarehouse ? nearestHub(view, firstWarehouse.id) : null;
   const worn = Object.values(view.carriers).filter(
     (c) => c.owner === view.playerId && (c.wear ?? 0) > 0,
   );
   return (
-    <Panel title="Your empire" tag="NONE SELECTED" className={styles['panel']}>
+    <Panel
+      title="Your empire"
+      tag="NONE SELECTED"
+      className={styles['panel']}
+      onExpand={onExpand}
+      onClose={onClose}
+    >
       <div className={styles['stack']}>
         <div className={styles['chips']}>
           <Chip label="DISTRICTS" value={String(e.districts)} />
           <Chip label="CREWS" value={String(e.crews)} />
           <Chip label="CARRIERS" value={String(e.carriers)} />
         </div>
+        {onCrewRoster && <Button onClick={onCrewRoster}>Your crews</Button>}
+        {onFleetRoster && <Button onClick={onFleetRoster}>Your fleet</Button>}
+        {market && firstWarehouse && onMarket && (
+          <Button onClick={() => onMarket(market, firstWarehouse.id)}>Open nearest market</Button>
+        )}
         {worn.length > 0 && (
           <div className={styles['block']}>
             <span className={styles['cap']}>WORN CARRIERS</span>

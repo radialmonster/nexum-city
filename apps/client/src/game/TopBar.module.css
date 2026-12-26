@@ -30,6 +30,30 @@
   min-width: var(--size-toggle);
 }
 
+.race-button {
+  justify-content: center;
+  min-height: var(--size-touch);
+  padding: 0;
+  border: 0;
+  background: none;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.race-button:focus-visible {
+  outline: var(--border-thin) solid var(--color-accent);
+  outline-offset: var(--space-xs);
+}
+
+.race-link {
+  color: var(--color-accent);
+}
+
+.race-button:hover .race-link {
+  text-decoration: underline;
+}
+
 .racebar {
   display: flex;
   gap: var(--space-3xs);

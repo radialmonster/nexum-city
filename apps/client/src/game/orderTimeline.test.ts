@@ -69,6 +69,117 @@ describe('timelineEntries', () => {
     expect(e?.text).toMatch(/^RETURN to Alpha Docks/);
   });
 
+  it('does not offer recall for a street courier even though it uses haul movement', () => {
+    const view = makeView({
+      movements: {
+        m1: {
+          id: 'm1',
+          owner: 'me',
+          kind: 'haul',
+          carrierId: null,
+          carrierKind: 'foot',
+          crewIds: ['c1'],
+          cargo: goods,
+          route: ['a', 'b'],
+          lengthM: 1,
+          from: 'a',
+          to: 'b',
+          departMs: now - 1,
+          arriveMs: now + 60_000,
+          job: {
+            id: 'j1',
+            kind: 'courier',
+            minutes: 5,
+            good: 'parts',
+            qty: 1,
+            creditsAtoms: 0,
+            pick: 0,
+          },
+        },
+      },
+    });
+    const [entry] = timelineEntries(view, [], now);
+    expect(entry?.recallId).toBeNull();
+    expect(entry?.text).toContain('JOB');
+  });
+
+  it('does not offer to recall raiders already returning with loot', () => {
+    const view = makeView({
+      movements: {
+        m: {
+          id: 'm',
+          owner: 'me',
+          kind: 'return',
+          carrierId: null,
+          carrierKind: 'foot',
+          crewIds: ['c1'],
+          cargo: { ...goods, parts: 1 },
+          route: ['b', 'a'],
+          lengthM: 500,
+          from: 'b',
+          to: 'a',
+          departMs: now,
+          arriveMs: now + 600_000,
+        },
+      },
+    });
+    expect(timelineEntries(view, [], now)[0]).toMatchObject({ kind: 'return', recallId: null });
+  });
+
+  it('indicates the planned return on a haul and lets you recall an active empty return', () => {
+    const base = {
+      id: 'm',
+      owner: 'me',
+      carrierId: null,
+      carrierKind: 'foot' as const,
+      crewIds: ['c1'],
+      cargo: goods,
+      route: ['b', 'a'],
+      lengthM: 500,
+      from: 'b',
+      to: 'a',
+      departMs: now,
+      arriveMs: now + 600_000,
+    };
+    const view = makeView({ movements: { m: { ...base, kind: 'haul', returnHome: true } } });
+    expect(timelineEntries(view, [], now)[0]?.text).toContain('RETURN PLANNED');
+    view.movements['m'] = { ...base, kind: 'move', emptyReturn: true };
+    expect(timelineEntries(view, [], now)[0]).toMatchObject({
+      text: expect.stringMatching(/^EMPTY RETURN/),
+      recallId: 'm',
+    });
+  });
+
+  it('shows the planned backup but removes recall once the crews are rerouted', () => {
+    const base = {
+      id: 'm',
+      owner: 'me',
+      kind: 'settle' as const,
+      carrierId: null,
+      carrierKind: 'foot' as const,
+      crewIds: ['c1'],
+      cargo: goods,
+      route: ['a', 'b'],
+      lengthM: 500,
+      from: 'a',
+      to: 'b',
+      departMs: now,
+      arriveMs: now + 600_000,
+    };
+    const view = makeView({ movements: { m: { ...base, fallbackTarget: 'a' } } });
+    expect(timelineEntries(view, [], now)[0]).toMatchObject({
+      text: expect.stringContaining('BACKUP Alpha Docks'),
+      recallId: 'm',
+      districtId: 'b',
+    });
+    view.movements['m'] = { ...base, from: 'b', to: 'a', route: ['b', 'a'], fallbackLeg: true };
+    expect(timelineEntries(view, [], now)[0]).toMatchObject({
+      text: expect.stringMatching(/^BACKUP CLAIM to Alpha Docks/),
+      recallId: null,
+      districtId: 'a',
+    });
+  });
+
   it('estimates a siege finish from pace since the start event', () => {
     const view = makeView();
     const b = view.districts['b'];

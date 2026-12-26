@@ -50,13 +50,44 @@
   letter-spacing: var(--letter-spacing-widest);
   color: var(--color-accent);
   text-transform: uppercase;
-  white-space: nowrap;
   border-bottom: var(--border-thin) solid var(--color-line);
   background: linear-gradient(
     90deg,
     color-mix(in srgb, var(--color-accent) 10%, transparent),
     transparent 60%
   );
+}
+
+.title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  font: inherit;
+  overflow-wrap: anywhere;
+}
+
+.title-action {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--space-xs);
+  padding: 0;
+  font: inherit;
+  letter-spacing: inherit;
+  color: inherit;
+  text-align: start;
+  text-transform: inherit;
+  background: none;
+  border: 0;
+  cursor: pointer;
+}
+
+.title-action:hover {
+  text-decoration: underline;
+}
+
+.title-action:focus-visible {
+  outline: var(--border-thin) solid var(--color-accent);
+  outline-offset: var(--space-3xs);
 }
 
 .tag {

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { balance } from '@nexum/sim';
-import { siegeOdds } from './odds';
+import { attackHoursLeft, siegeOdds } from './odds';
+import { makeView } from './testing';
 
 describe('siegeOdds', () => {
   it('has no capture time with no attackers', () => {
@@ -43,5 +44,17 @@ describe('siegeOdds', () => {
       20 / (20 + guard),
       2,
     );
+  });
+
+  it('does not count the attacking squad or visitors as defenders of an active siege', () => {
+    const view = makeView();
+    const target = view.districts['b'];
+    const crew = view.crews['c1'];
+    if (target?.relation !== 'visible' || !crew) throw new Error('Missing siege fixture');
+    target.presence = { rival: 1, me: 1, visitor: 3 };
+    crew.loc = { at: 'b' };
+    crew.strength = 10;
+    const odds = siegeOdds({ attackers: [10], defenderCount: 1, leader: true });
+    expect(attackHoursLeft(view, 'b', 0.5)).toBe(odds.hoursToCapture / 2);
   });
 });

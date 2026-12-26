@@ -1,0 +1,23 @@
+.frame {
+  display: grid;
+  justify-items: center;
+  align-content: start;
+  gap: var(--space-md);
+  padding: var(--space-3xl) var(--space-xl);
+  color: var(--color-text-dim);
+  text-align: center;
+}
+
+.frame p {
+  margin: 0;
+}
+
+.reload {
+  min-height: var(--size-touch);
+  padding-inline: var(--space-lg);
+  border: var(--border-thin) solid var(--color-accent);
+  background: var(--color-surface);
+  color: var(--color-text-bright);
+  font: inherit;
+  cursor: pointer;
+}

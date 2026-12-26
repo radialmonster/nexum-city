@@ -17,6 +17,7 @@ export interface StreamDeps {
   readonly cursor: () => number;
   readonly onItems: (items: readonly FeedItem[]) => void;
   readonly onTick: (nowMs: number) => void;
+  readonly onPoll?: (() => void) | undefined;
   readonly onLink: (link: LinkState) => void;
   readonly pollMs?: number;
   readonly retrySseMs?: number;
@@ -43,7 +44,9 @@ export function startStream(deps: StreamDeps): () => void {
     deps
       .fetchFeed(deps.cursor())
       .then((items) => {
-        if (!stopped && items.length > 0) deps.onItems(items);
+        if (stopped) return;
+        if (items.length > 0) deps.onItems(items);
+        deps.onPoll?.();
       })
       .catch(() => {
         /* the next poll will try again */
@@ -84,6 +87,7 @@ export function startStream(deps: StreamDeps): () => void {
       deps.onLink('live');
     };
     es.addEventListener('game', (ev) => {
+      if (stopped || source !== es) return;
       try {
         const item = feedItemSchema.parse(JSON.parse(String(ev.data)));
         deps.onItems([item]);
@@ -92,6 +96,7 @@ export function startStream(deps: StreamDeps): () => void {
       }
     });
     es.addEventListener('tick', (ev) => {
+      if (stopped || source !== es) return;
       try {
         const parsed: unknown = JSON.parse(String(ev.data));
         const nowMs =

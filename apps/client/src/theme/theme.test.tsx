@@ -43,12 +43,12 @@ describe('theme injection', () => {
     expect(themeCss('neon')).not.toBe(themeCss('highContrast'));
   });
 
-  it('switching theme in the kit page changes the injected CSS variables', () => {
+  it('switching theme in the kit page changes the injected CSS variables', async () => {
     render(<App path="/kit" />);
     expect(injectedCss()).toContain(`--color-bg: ${neon.color.bg};`);
     expect(neon.color.bg).not.toBe(highContrast.color.bg);
 
-    fireEvent.click(screen.getByRole('button', { name: 'highContrast' }));
+    fireEvent.click(await screen.findByRole('button', { name: 'highContrast' }));
     expect(injectedCss()).toContain(`--color-bg: ${highContrast.color.bg};`);
     expect(injectedCss()).not.toContain(`--color-bg: ${neon.color.bg};`);
 
@@ -56,9 +56,9 @@ describe('theme injection', () => {
     expect(injectedCss()).toContain(`--color-bg: ${neon.color.bg};`);
   });
 
-  it('the scale slider drives --s-user', () => {
+  it('the scale slider drives --s-user', async () => {
     render(<App path="/kit" />);
-    fireEvent.change(screen.getByRole('slider'), { target: { value: '1.3' } });
+    fireEvent.change(await screen.findByRole('slider'), { target: { value: '1.3' } });
     expect(document.documentElement.style.getPropertyValue('--s-user')).toBe('1.3');
   });
 });

@@ -53,3 +53,9 @@
 .go:focus-visible strong {
   color: var(--color-accent);
 }
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--space-sm);
+}

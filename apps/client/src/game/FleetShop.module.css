@@ -1,0 +1,33 @@
+.shop,
+.offer {
+  display: grid;
+}
+
+.offer {
+  gap: var(--space-xs);
+}
+
+.shop {
+  gap: var(--space-sm);
+}
+
+.title {
+  margin: 0;
+  font-size: var(--font-size-xs);
+  font-weight: inherit;
+  letter-spacing: var(--letter-spacing-widest);
+  color: var(--color-text-dim);
+}
+
+.stats,
+.pitch {
+  font-size: var(--font-size-xs);
+}
+
+.stats {
+  color: var(--color-text);
+}
+
+.pitch {
+  color: var(--color-text-dim);
+}

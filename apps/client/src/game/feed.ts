@@ -1,10 +1,30 @@
-import type { FeedItem, PlayerView } from '@nexum/contracts';
+import {
+  autoSaleReportSchema,
+  deliverySpaceReportSchema,
+  hubCollectionReportSchema,
+  errorCodeSchema,
+  scoutIntelSchema,
+  type FeedItem,
+  type PlayerView,
+} from '@nexum/contracts';
 import type { Tone } from '../ui';
 import { contractIdOf, describeContract } from './contractFeed';
-import { streetEnds, whoIs, type CrewNames } from './derive';
+import {
+  buildingLabel,
+  carrierKindLabel,
+  carrierLabel,
+  crewLabel,
+  streetEnds,
+  whoIs,
+  type CrewNames,
+} from './derive';
+import { kitName } from './kitName';
+import { fortifications } from './scoutIntel';
+import { credits } from './market';
+import { messageFor } from './messages';
 import { spottingTower } from './towers';
 
-/** One line of the "While you were away" column. */
+/** One line of the Recent Activity feed. */
 export interface FeedEntry {
   readonly seq: number;
   readonly at: number;
@@ -28,6 +48,67 @@ export interface FeedEntry {
 }
 
 type Data = FeedItem['event']['data'];
+
+/** Personal district changes in the loaded feed, including events outside the display limit. */
+export function territoryChanges(feed: readonly FeedItem[], playerId: string, since: number) {
+  let settled = 0;
+  let captured = 0;
+  let lost = 0;
+  if (since > 0) {
+    for (const { event } of feed) {
+      if (event.at <= since) continue;
+      if (event.kind === 'settle.done' && event.data['owner'] === playerId) settled += 1;
+      if (event.kind === 'siege.captured') {
+        if (event.data['attacker'] === playerId) captured += 1;
+        if (event.data['defender'] === playerId) lost += 1;
+      }
+    }
+  }
+  return { settled, captured, lost };
+}
+
+/** Personal operations in the loaded feed. These categories can overlap, so there is no total. */
+export function operationChanges(feed: readonly FeedItem[], playerId: string, since: number) {
+  const counts = { builds: 0, jobs: 0, hauls: 0, contracts: 0, convoyHits: 0 };
+  if (since <= 0) return counts;
+  for (const { event } of feed) {
+    if (event.at <= since) continue;
+    switch (event.kind) {
+      case 'build.done':
+        if (event.actors[0] === playerId) counts.builds += 1;
+        break;
+      case 'job.done':
+        if (event.actors[0] === playerId) counts.jobs += 1;
+        break;
+      case 'arrived':
+        if (
+          event.actors[0] === playerId &&
+          movementKindOf(event.data) === 'haul' &&
+          event.data['recalled'] !== true
+        )
+          counts.hauls += 1;
+        break;
+      case 'contract.done':
+        if (event.data['taker'] === playerId && event.actors.includes(playerId))
+          counts.contracts += 1;
+        break;
+      case 'raid.hit':
+        if (event.actors[1] === playerId) counts.convoyHits += 1;
+        break;
+    }
+  }
+  return counts;
+}
+
+/** Older arrival events may carry a movement object instead of its kind. */
+function movementKindOf(data: Data) {
+  const movement = data['movement'];
+  return typeof movement === 'string'
+    ? movement
+    : movement && typeof movement === 'object' && !Array.isArray(movement)
+      ? movement['kind']
+      : undefined;
+}
 
 const str = (d: Data, k: string): string | undefined => {
   const v = d[k];
@@ -56,8 +137,6 @@ export function goodsText(d: Data, k: string): string | null {
   }
   return parts.length > 0 ? parts.join(', ') : null;
 }
-
-const cap = (s: string): string => s.charAt(0).toUpperCase() + s.slice(1);
 
 /** Whole units with thousands separators and no decimals below one. */
 export function formatUnits(n: number): string {
@@ -88,6 +167,31 @@ export function describeEvent(
   const base = { seq: item.seq, at: event.at, districtId: placeId, eventKind: event.kind };
 
   switch (event.kind) {
+    case 'reserve.planned':
+    case 'reserve.cancelled':
+    case 'reserve.sent':
+    case 'reserve.missed': {
+      if (!event.actors.includes(me)) return null;
+      const crew = crewLabel(view, str(d, 'crewId') ?? '');
+      const station = name(str(d, 'from'));
+      const destination = name(placeId);
+      const why = errorCodeSchema.safeParse(d['reason']);
+      const text =
+        event.kind === 'reserve.planned'
+          ? `${crew} at ${station} is on standby for a siege at ${destination}.`
+          : event.kind === 'reserve.cancelled'
+            ? `Standby relief for ${destination} was cancelled.`
+            : event.kind === 'reserve.sent'
+              ? `${crew} left ${station} to reinforce ${destination} as planned.`
+              : `Standby relief for ${destination} did not leave. ${why.success ? messageFor(why.data) : 'The crew or trip was not available.'}`;
+      return {
+        ...base,
+        kind: 'STANDBY RELIEF',
+        glyph: '+',
+        tone: event.kind === 'reserve.missed' ? 'warn' : 'accent',
+        text,
+      };
+    }
     case 'siege.started': {
       const attacker = str(d, 'attacker');
       const defender = str(d, 'defender');
@@ -246,6 +350,26 @@ export function describeEvent(
               : `${who(victim)}'s Runner slipped past ${who(raider)}'s ambush ${street}.`,
       };
     }
+    case 'crew.equipped': {
+      const crewId = str(d, 'crewId');
+      const pattern = str(d, 'pattern');
+      const tier = num(d, 'tier');
+      if (
+        event.actors[0] !== me ||
+        !crewId ||
+        (pattern !== 'breach' && pattern !== 'bulwark') ||
+        (tier !== 1 && tier !== 2)
+      )
+        return null;
+      const price = num(d, 'credits');
+      return {
+        ...base,
+        kind: 'CREW KIT',
+        glyph: '+',
+        tone: 'accentAlt',
+        text: `${crewLabel(view, crewId)} equipped ${kitName({ pattern, tier })}${price !== undefined ? ` for ${formatUnits(price)} cr` : ''}.`,
+      };
+    }
     case 'carrier.bought': {
       if (event.actors[0] !== me) return null;
       const kind = str(d, 'kind') ?? 'runner';
@@ -254,7 +378,7 @@ export function describeEvent(
         kind: 'FLEET',
         glyph: '+',
         tone: 'accentAlt',
-        text: `You bought a ${cap(kind)}${placeId ? ` at ${name(placeId)}` : ''}.`,
+        text: `You bought a ${carrierKindLabel(kind)}${placeId ? ` at ${name(placeId)}` : ''}.`,
       };
     }
     case 'ambush.cleared':
@@ -312,28 +436,121 @@ export function describeEvent(
       };
     }
     case 'arrived': {
-      const movement = d['movement'];
-      const kind =
-        movement && typeof movement === 'object' && !Array.isArray(movement)
-          ? movement['kind']
-          : undefined;
+      const pickup = event.actors.includes(me)
+        ? hubCollectionReportSchema.safeParse(d['hubCollection'])
+        : null;
+      if (pickup?.success) {
+        const report = pickup.data;
+        const text =
+          report.status === 'origin_lost'
+            ? `Your pickup stayed at ${name(placeId)} because ${name(report.home)} is no longer yours. No goods were taken.`
+            : report.status === 'empty'
+              ? `No whole ${report.good} remained in the stash at ${name(placeId)}. The crew is returning empty.`
+              : `Picked up ${report.qty < report.wanted ? `${formatUnits(report.qty)} of ${formatUnits(report.wanted)}` : formatUnits(report.qty)} ${report.good} at ${name(placeId)}. Returning to ${name(report.home)}.`;
+        return {
+          ...base,
+          kind: 'PICKUP',
+          glyph: '>',
+          tone: report.status === 'collected' && report.qty === report.wanted ? 'ok' : 'warn',
+          text,
+        };
+      }
+      const recovery = str(d, 'recovery');
+      const recoveredCarrier = str(d, 'recoveryCarrierId');
+      if (recovery && recoveredCarrier && event.actors.includes(me)) {
+        const vehicle = carrierLabel(view, recoveredCarrier);
+        const destination = str(d, 'recoveryTo');
+        const walking = destination ? ` Your crew is walking to ${name(destination)}.` : '';
+        const text =
+          recovery === 'picked_up'
+            ? `Your crew picked up ${vehicle}. ${destination ? `They are driving back to ${name(destination)}.` : 'They are driving back.'}`
+            : recovery === 'missed'
+              ? `${vehicle} wasn't there when your crew arrived.${walking}`
+              : recovery === 'origin_lost'
+                ? `Your pickup was called off because its dispatch district changed hands.${walking}`
+                : recovery === 'finished'
+                  ? `The pickup trip ended at ${name(destination ?? placeId)}.`
+                  : null;
+        if (text)
+          return {
+            ...base,
+            districtId: destination ?? placeId,
+            kind: 'PICKUP',
+            glyph: '>',
+            tone: recovery === 'missed' || recovery === 'origin_lost' ? 'warn' : 'ok',
+            text,
+          };
+      }
+      const backup = str(d, 'settlementRedirect');
+      if (backup && event.actors.includes(me)) {
+        return {
+          ...base,
+          districtId: backup,
+          kind: 'SETTLE',
+          glyph: '+',
+          tone: 'accent',
+          text: `${name(placeId)} was taken. Your crews kept their supplies and are heading to the backup plot at ${name(backup)}.`,
+        };
+      }
+      const kind = movementKindOf(d);
       const recalled = d['recalled'] === true;
-      const word =
-        kind === 'haul'
+      const word = recalled
+        ? 'Crews came back to'
+        : kind === 'haul'
           ? 'Delivery arrived at'
           : kind === 'siege'
             ? 'Siege crews reached'
             : kind === 'scout'
               ? 'Scouts reached'
-              : recalled
-                ? 'Crews came back to'
-                : 'Crews arrived at';
+              : 'Crews arrived at';
+      const automatic = str(d, 'autoReturn');
+      const original = name(str(d, 'autoReturnTo'));
+      const scout =
+        kind === 'scout' && !recalled && event.actors.includes(me)
+          ? scoutIntelSchema.safeParse(d['scoutIntel'])
+          : null;
+      const sale =
+        !recalled && event.actors.includes(me)
+          ? autoSaleReportSchema.safeParse(d['autoSale'])
+          : null;
+      const result = sale?.success ? sale.data : null;
+      const space =
+        !recalled && event.actors.includes(me)
+          ? deliverySpaceReportSchema.safeParse(d['spaceMade'])
+          : null;
+      const spaceText = space?.success
+        ? ` Discarded ${space.data.qty.toLocaleString('en-US', { maximumFractionDigits: 5 })} ${space.data.good} to make room.`
+        : '';
+      const saleText =
+        result?.status === 'placed'
+          ? result.remaining === 0
+            ? ` Sold ${String(result.qty)} ${result.good} at or above ${credits(result.minPrice)} cr each.`
+            : ` Listed ${String(result.qty)} ${result.good} at ${credits(result.minPrice)} cr minimum. ${String(result.remaining)} ${result.remaining === 1 ? 'remains' : 'remain'} on the book.`
+          : result?.status === 'skipped'
+            ? result.reason === 'no_whole_goods'
+              ? ` No whole units of ${result.good} arrived to list.`
+              : result.reason === 'too_many_orders'
+                ? ' Sale skipped because you reached the open order limit. The goods are in your hub stash.'
+                : ' No sale was posted. The surviving goods are in your hub stash.'
+            : '';
+      const text =
+        automatic === 'finished'
+          ? `Your crews returned empty to ${name(placeId)}.`
+          : `${word} ${name(placeId)}.${
+              automatic === 'started'
+                ? ` Crews are heading back empty to ${original}.`
+                : automatic === 'skipped'
+                  ? ` The crews stayed at the hub because ${original} is no longer yours.`
+                  : ''
+            }`;
       return {
         ...base,
-        kind: 'DELIVERY',
-        glyph: '>',
-        tone: 'ok',
-        text: `${word} ${name(placeId)}.`,
+        kind: scout?.success ? 'SCOUT REPORT' : 'DELIVERY',
+        glyph: scout?.success ? '?' : '>',
+        tone: result?.status === 'skipped' ? 'warn' : 'ok',
+        text: scout?.success
+          ? `${text} The arrival report recorded ${fortifications(scout.data)}.`
+          : `${text}${saleText}${spaceText}`,
       };
     }
     case 'job.done': {
@@ -388,7 +605,7 @@ export function describeEvent(
         kind: 'BUILD',
         glyph: '+',
         tone: 'accentAlt',
-        text: `${cap(building)}${level === undefined ? '' : ` level ${String(level)}`} finished in ${name(placeId)}.`,
+        text: `${buildingLabel(building)}${level === undefined ? '' : ` level ${String(level)}`} finished in ${name(placeId)}.`,
       };
     }
     case 'trade.filled': {
@@ -520,10 +737,12 @@ export function describeEvent(
       const reason = str(d, 'reason');
       const why =
         reason === 'taken'
-          ? 'someone else got there first'
+          ? 'another crew reached the plot first'
           : reason === 'captured'
             ? 'the plot was captured'
-            : 'the settlement was abandoned';
+            : reason === 'raided'
+              ? 'supplies were stolen on the way'
+              : 'the settlement was abandoned';
       return {
         ...base,
         kind: 'SETTLE',

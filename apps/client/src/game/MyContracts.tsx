@@ -57,9 +57,10 @@ export function MyContracts({ view, nowMs, onDeliver, onBoard }: MyContractsProp
                 <span className={styles['meta']} data-testid="contract-en-route">
                   On the way, ETA {shortDuration(Math.max(0, onWay.arriveMs - nowMs))} (
                   {onWay.units} units).
+                  {onWay.arriveMs >= c.dueMs && ' Some cargo is due to arrive too late.'}
                 </span>
               )}
-              {toSend > 0 && left > 0 && (
+              {!late && toSend > 0 && left > 0 && (
                 <div className={styles['actions']}>
                   <Button
                     variant="primary"

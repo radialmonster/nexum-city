@@ -20,6 +20,18 @@
   color: var(--color-text-bright);
 }
 
+.profile {
+  display: grid;
+  justify-items: start;
+  gap: var(--space-sm);
+  padding-block-end: var(--space-sm);
+  border-bottom: var(--border-thin) solid var(--color-line);
+}
+
+.profile p {
+  margin: 0;
+}
+
 .stance[data-stance='hostile'] {
   color: var(--color-danger);
 }

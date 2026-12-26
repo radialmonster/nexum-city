@@ -177,6 +177,21 @@ describe('fuel', () => {
     expect(fuelCheck(v2, 'a', 'van', 2000, 0.15).enough).toBe(false);
   });
 
+  it('quotes each leg exactly and rounds up only the displayed power', () => {
+    const base = makeView();
+    const view = makeView({ districts: { ...base.districts, a: ownA(0.075) as never } });
+    expect(fuelCheck(view, 'a', 'van', 1010, 0)).toEqual({ units: 0.06, enough: true });
+    expect(fuelCheck(view, 'a', 'van', 1010, 0, { emptyReturn: true })).toEqual({
+      units: 0.11,
+      enough: false,
+    });
+    expect(fuelCheck(view, 'a', 'van', 1010, 0, { contingencyM: 350 })).toEqual({
+      units: 0.07,
+      enough: true,
+    });
+    expect(fuelCheck(view, 'b', 'van', 1010, 0)).toEqual({ units: 0, enough: true });
+  });
+
   it('finds the nearest hub', () => {
     expect(nearestHub(world(), 'a')).toBe('h1');
   });
