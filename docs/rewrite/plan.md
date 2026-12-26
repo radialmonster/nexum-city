@@ -7,7 +7,7 @@ How we turn the design (`docs/design/rewrite-design.md`) and the mockup
 
 - **Owner:** radialmonster
 - **Started:** 2026-11-22
-- **Status:** Phase 0 (skeleton, theme and UI kit); Phase A task A5 is still open
+- **Status:** Local playtest. The playable sim and asynchronous orders are in place. Keep current changes local while the overnight seasons and newcomer load tests run.
 
 ## Goal
 
@@ -157,6 +157,8 @@ Each phase ends with something you can open, run or test. Tasks and their status
 
 ### Phase 6: Test season and deploy
 
+Local development and playtesting continue. FlyWP deployment and the domain decision are deferred for now.
+
 - 7-day test season, leaderboard, season end and reset (done, task 61).
 - Deploy to the owner's FlyWP server as a Docker Compose app behind FlyWP's Nginx. FlyWP's "From GitHub" option reads `docker-compose.yml` from the root of this repo on a chosen branch, so the compose file must be production-ready at the root. Check whether FlyWP builds images from the repo or needs a published image (GHCR). The domain is to be decided.
 - Logs, a health check, automatic restart, nightly SQLite backups.
@@ -170,6 +172,8 @@ These are milestones 2 and 3 in the design doc:
 
 - raids and escorts;
 - Runner carrier;
+- Garage fleet shop: Lockbox for valuable loads and Mule for repeat freight, tested locally before any wider rollout;
+- local controls audit: make the visible action match the order actually sent, keep order forms accessible on phones, explain blocked logistics, and expose the existing Recruit order;
 - contracts;
 - Watchtower and Garage;
 - animated replay;

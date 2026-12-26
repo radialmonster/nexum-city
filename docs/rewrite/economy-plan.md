@@ -93,6 +93,8 @@ Status: approved by the owner on 2026-11-22 ("make a plan file and proceed all")
 
 - A third hub (North Hub) when the city grows big enough.
 - A small trade fee at hubs as a money sink: built and set to 0 percent. The nightly levy was removed by the owner on 2026-11-22 (it punished saving and hit newcomers on night one), so only upkeep (20 cr a day per extra district) remains and money growth day 1 to 7 is about 10x. A fee of 3 to 8 percent barely moves that; a better sink is an open follow-up.
+- Local post-levy baseline on `ccfb4de`, using `node scripts/economy-diag.mjs 1 16`: mean credits held rose from 1,368 on day 1 to 16,082 on day 7 (11.76× versus the 3× flag). No invariant failures. Raid success was 60.9%, raider lead was 1.07×, and merchants averaged 2.47 districts. Use this as the comparison when testing a replacement sink without taxing savings.
+- The Garage fleet shop gives players an optional way to spend credits on a specific hauling advantage. Purchases go to the city and remove credits from circulation. Because the specialists are capped, treat this as a one-time sink per vehicle per season, not a replacement for recurring sinks. Bot buying and the money-supply impact of fleet adoption are not yet measured.
 
 ## Harness targets (seeds 1 to 16, invariants 0, no floor lowered)
 

@@ -10,7 +10,7 @@ An asynchronous cyberpunk city-war strategy game for the browser. Players check 
 
 The city grows as new players arrive.
 
-**Status:** early rewrite. Nothing playable yet.
+**Status:** playable locally. The first seven-day season loop, bots, contracts, and hub economy are implemented. Hosted deployment is deferred while local development and playtesting continue.
 
 - Design: [`docs/design/rewrite-design.md`](docs/design/rewrite-design.md)
 - Visual mockup: [`docs/design/rewrite-mockup.html`](docs/design/rewrite-mockup.html). Download it and open it in a browser.
